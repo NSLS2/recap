@@ -33,11 +33,12 @@ class QueryService:
                 schema, spec, namespace_path=request.namespace_path
             )
         else:
-            authorization = AuthorizedQuery.from_policy(
-                policy, actor, namespace_path=request.namespace_path
+            authorization = AuthorizedQuery.for_spec(
+                policy,
+                actor,
+                namespace_path=request.namespace_path,
+                include_mutable=spec.include_mutable,
             )
-            if not spec.include_mutable:
-                authorization = authorization.for_read()
             batch = self.backend.query_batch_authorized(
                 schema, spec, authorization=authorization
             )
@@ -51,11 +52,12 @@ class QueryService:
                 schema, spec, namespace_path=request.namespace_path
             )
         else:
-            authorization = AuthorizedQuery.from_policy(
-                policy, actor, namespace_path=request.namespace_path
+            authorization = AuthorizedQuery.for_spec(
+                policy,
+                actor,
+                namespace_path=request.namespace_path,
+                include_mutable=spec.include_mutable,
             )
-            if not spec.include_mutable:
-                authorization = authorization.for_read()
             value = self.backend.count_authorized(
                 schema, spec, authorization=authorization
             )

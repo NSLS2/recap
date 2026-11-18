@@ -56,6 +56,19 @@ class AuthorizedQuery:
             permissions=policy.permissions_for(actor, namespace_path),
         )
 
+    @classmethod
+    def for_spec(
+        cls,
+        policy: NamespacePolicy,
+        actor: RequestActor,
+        *,
+        namespace_path: str,
+        include_mutable: bool,
+    ) -> AuthorizedQuery:
+        """Build visibility authorization for the requested lifecycle states."""
+        authorization = cls.from_policy(policy, actor, namespace_path=namespace_path)
+        return authorization if include_mutable else authorization.for_read()
+
     def apply(self, model, stmt, *, context_id, ancestor_ids, include_archived=False):
         """Add actor visibility before caller-controlled query operations."""
         read_scope, write_scope = _MODEL_SCOPES[model]

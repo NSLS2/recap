@@ -261,7 +261,8 @@ def test_scoped_local_get_resource_resolves_namespace_without_active_context(tmp
     root.create_namespace("beamline/amx")
     with root.build_resource_template(name="Sample", type_names=["sample"]):
         pass
-    root.create_resource("S-001", "Sample")
+    with root.build_resource("S-001", "Sample") as builder:
+        builder.finalize()
     # root._namespace_context = None
     scoped = root.namespace("beamline/amx")
 

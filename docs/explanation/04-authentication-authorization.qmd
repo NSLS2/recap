@@ -21,8 +21,11 @@ Authentication produces an immutable `RequestActor` containing:
 The actor is created once per request and passed through REST request context.
 Query and command requests use ordinary JSON over authenticated REST. Local
 execution uses an unrestricted single-user actor and policy; remote execution
-authenticates each request and applies server policy. Both use namespace-scoped
-query semantics.
+authenticates each request and applies server policy. Local and remote reads run
+the same visibility check: active templates and resources are visible in their
+own namespace and descendants with read scope, while process runs require exact
+namespace context. Mutable objects are visible only in their own namespace,
+with explicit `include_mutable` and write scope.
 
 ## Scopes
 

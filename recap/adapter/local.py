@@ -35,6 +35,7 @@ from recap.adapter.query_loaders import (
 )
 from recap.adapter.schema_registry import SCHEMA_REGISTRY
 from recap.authorization.query import AuthorizedQuery
+from recap.commands.context import build_local_command_context
 from recap.commands.models import (
     CommandContext,
     CommandModel,
@@ -709,30 +710,6 @@ class LocalBackend(
             for path in self.list_child_namespace_paths(parent_path)
         ]
 
-    def _apply_namespace_visibility(
-        self, model, stmt, spec: QuerySpec, namespace_path: str
-    ):
-        context_id, ancestor_ids = self._namespace_visibility(namespace_path)
-        statuses = [LifecycleStatus.ACTIVE]
-        if spec.include_mutable:
-            statuses.append(LifecycleStatus.MUTABLE)
-        if spec.include_archived:
-            statuses.append(LifecycleStatus.ARCHIVED)
-
-        if model is ProcessRun:
-            return stmt.where(
-                model.namespace_id == context_id,
-                model.status.in_(statuses),
-            )
-        if model in {ProcessTemplate, ResourceTemplate, Resource}:
-            return stmt.where(
-                model.namespace_id.in_(ancestor_ids),
-                model.status.in_(statuses),
-            )
-        if model is Namespace:
-            return stmt.where(model.id.in_(ancestor_ids), model.status.in_(statuses))
-        return stmt
-
     def _apply_namespace_metadata(self, stmt, spec: QuerySpec):
         for key, value in spec.local_metadata_filters.items():
             stmt = stmt.where(Namespace.metadata_json[key].as_string() == value)
@@ -758,24 +735,21 @@ class LocalBackend(
         schema: type[SchemaT],
         spec: QuerySpec,
         namespace_path: str,
-        authorization: AuthorizedQuery | None = None,
+        authorization: AuthorizedQuery,
     ) -> Select:
         try:
             model = SCHEMA_REGISTRY.by_model(schema).orm_model
         except KeyError:
             model = SCHEMA_MODEL_MAPPING[schema]
         stmt = select(model)
-        if authorization is None:
-            stmt = self._apply_namespace_visibility(model, stmt, spec, namespace_path)
-        else:
-            context_id, ancestor_ids = self._namespace_visibility(namespace_path)
-            stmt = authorization.apply(
-                model,
-                stmt,
-                context_id=context_id,
-                ancestor_ids=ancestor_ids,
-                include_archived=spec.include_archived,
-            )
+        context_id, ancestor_ids = self._namespace_visibility(namespace_path)
+        stmt = authorization.apply(
+            model,
+            stmt,
+            context_id=context_id,
+            ancestor_ids=ancestor_ids,
+            include_archived=spec.include_archived,
+        )
 
         if model is ResourceTemplate and "types__names_in" in spec.filters:
             type_names = spec.filters["types__names_in"]
@@ -851,7 +825,14 @@ class LocalBackend(
         self, schema: type[SchemaT], spec: QuerySpec, *, namespace_path: str
     ) -> EntityBatch:
         """Collect normalized records directly while ORM rows remain attached."""
-        return self._query(schema, spec, namespace_path, authorization=None)
+        context = build_local_command_context()
+        authorization = AuthorizedQuery.for_spec(
+            context.policy,
+            context.actor,
+            namespace_path=namespace_path,
+            include_mutable=spec.include_mutable,
+        )
+        return self.query_batch_authorized(schema, spec, authorization=authorization)
 
     def query_batch_authorized(
         self, schema: type[SchemaT], spec: QuerySpec, *, authorization: AuthorizedQuery
@@ -869,7 +850,7 @@ class LocalBackend(
         spec: QuerySpec,
         namespace_path: str,
         *,
-        authorization: AuthorizedQuery | None,
+        authorization: AuthorizedQuery,
     ) -> EntityBatch:
         stmt = self._build_select(
             schema, spec, namespace_path, authorization=authorization
@@ -942,7 +923,14 @@ class LocalBackend(
     def count(
         self, schema: type[SchemaT], spec: QuerySpec, *, namespace_path: str
     ) -> int:
-        return self._count(schema, spec, namespace_path, authorization=None)
+        context = build_local_command_context()
+        authorization = AuthorizedQuery.for_spec(
+            context.policy,
+            context.actor,
+            namespace_path=namespace_path,
+            include_mutable=spec.include_mutable,
+        )
+        return self.count_authorized(schema, spec, authorization=authorization)
 
     def count_authorized(
         self,
@@ -964,7 +952,7 @@ class LocalBackend(
         spec: QuerySpec,
         namespace_path: str,
         *,
-        authorization: AuthorizedQuery | None,
+        authorization: AuthorizedQuery,
     ) -> int:
         stmt = self._build_select(
             schema, spec, namespace_path, authorization=authorization

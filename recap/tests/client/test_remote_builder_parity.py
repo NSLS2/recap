@@ -44,6 +44,46 @@ def seed_command_namespace(client):
     return scoped
 
 
+def test_unfinished_ancestor_objects_are_hidden_from_child_namespaces(command_client):
+    command_client.create_namespace("beamline")
+    command_client.create_namespace("beamline/amx")
+    parent = command_client.namespace("beamline")
+    child = command_client.namespace("beamline/amx")
+    with parent.build_resource_template(name="T", type_names=["thing"]):
+        pass
+    with parent.build_process_template("PT", "1.0") as process_template:
+        process_template.add_resource_slot(
+            "src", "thing", Direction.input, required=False
+        )
+
+    with pytest.raises(
+        ValueError, match="Process template 'PT' version '1.0' not found"
+    ):
+        child.build_process_run("r1", "", "PT", "1.0")
+    with pytest.raises(RecapNotFoundError, match="Resource template 'T'"):
+        child.create_resource("c1", "T")
+
+    mutable = parent.create_resource("p1", "T")
+    assert child.create_resource("c2", "T").name == "c2"
+    with pytest.raises(RecapNotFoundError):
+        child.build_resource(resource_id=mutable.id)
+    assert (
+        parent.build_resource(resource_id=mutable.id).resource.status.value == "MUTABLE"
+    )
+
+    with parent.build_resource(resource_id=mutable.id) as builder:
+        builder.finalize()
+    assert (
+        child.build_resource(resource_id=mutable.id).resource.status.value == "ACTIVE"
+    )
+    with parent.build_process_template(
+        process_template_id=process_template.template.id
+    ) as again:
+        again.finalize()
+    with child.build_process_run("r1", "", "PT", "1.0"):
+        pass
+
+
 def _seed_finalization_tree(client):
     scoped = seed_command_namespace(client)
     with scoped.build_resource_template(
