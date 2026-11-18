@@ -156,7 +156,7 @@ def test_process_run_direct_execution_and_replay_use_flat_snapshots(db_session):
 )
 def test_lifecycle_execution_and_replay_have_typed_single_batch_root(db_session, kind):
     run = _seed_run_with_resource_chain(db_session, name="lifecycle-batch", depth=1)
-    resource = next(iter(run.resources.values()))
+    resource = next(run.assignments.rows()).resource
     rows = {
         "resource": resource,
         "resource_template": resource.template,
@@ -190,7 +190,7 @@ def test_persisted_pre_upgrade_snapshot_replays_without_rewriting_record(
     db_session, kind, projection
 ):
     run = _seed_run_with_resource_chain(db_session, name="persisted-replay", depth=1)
-    resource = next(iter(run.resources.values()))
+    resource = next(run.assignments.rows()).resource
     row = {
         "resource": resource,
         "resource_template": resource.template,

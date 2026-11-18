@@ -107,7 +107,7 @@ def seed_process_run(
     db_session.flush()
     db_session.add(run)
     if with_resource:
-        run.resources[slot] = resource
+        run.assign(slot, resource)
 
     db_session.commit()
     return run.namespace, run

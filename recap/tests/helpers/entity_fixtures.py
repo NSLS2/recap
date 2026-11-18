@@ -180,8 +180,8 @@ def seed_loaded_well_plate(session: Session, well_count: int) -> LoadedPlateGrap
     )
     session.add(run)
     session.flush()
-    run.resources[slots["group"]] = group
-    run.resources[slots["plate"]] = plate
+    run.assign(slots["group"], group)
+    run.assign(slots["plate"], plate)
     root = run.steps["Transfer"]
     wells = tuple(plate.children.values())
     for index, source in enumerate(sources):
@@ -189,13 +189,14 @@ def seed_loaded_well_plate(session: Session, well_count: int) -> LoadedPlateGrap
         run.steps[child.name] = child
         session.flush()
         for name, resource in (("source", source), ("destination", wells[index])):
-            child.assignments[slots[name].id] = ResourceAssignment(
+            assignment = ResourceAssignment(
                 resource_slot_id=slots[name].id,
                 resource_slot=slots[name],
                 process_run=run,
                 step=child,
                 resource=resource,
             )
+            session.add(assignment)
     session.flush()
     return LoadedPlateGraph(
         namespace_path=namespace.path,
@@ -445,7 +446,7 @@ def _seed_run_with_resource_chain(db_session, *, name, depth, namespace=None):
 
     db_session.flush()
     db_session.add(run)
-    run.resources[slot] = root
+    run.assign(slot, root)
     run.finalize()
     db_session.commit()
     return run

@@ -330,7 +330,7 @@ def test_builder_can_copy_legacy_active_assignment_with_unchanged_id(client):
         slot = next(
             slot for slot in stored.template.resource_slots if slot.name == "sample"
         )
-        stored.resources[slot] = session.get(Resource, resources["sibling"].id)
+        stored.assign(slot, session.get(Resource, resources["sibling"].id))
         stored.finalize()
     with scoped.build_process_run(process_run_id=run.id) as builder:
         builder.assign_resource("sample", resources["sibling"], copy=True)

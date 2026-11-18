@@ -258,9 +258,9 @@ def test_platemate_workflow_with_recap(namespaced_session):  # noqa
     process_run.create_date = base_time
 
     db_session.add_all([lib_plate, xtal_plate, puck, process_run])
-    process_run.resources[lib_slot] = lib_plate
-    process_run.resources[xtal_slot] = xtal_plate
-    process_run.resources[puck_slot] = puck
+    process_run.assign(lib_slot, lib_plate)
+    process_run.assign(xtal_slot, xtal_plate)
+    process_run.assign(puck_slot, puck)
 
     library_wells = sorted(lib_plate.children.values(), key=lambda w: w.name)
     xtal_wells = sorted(xtal_plate.children.values(), key=lambda w: w.name)

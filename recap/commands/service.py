@@ -1696,8 +1696,8 @@ class CommandService:
                     if run.status is LifecycleStatus.ACTIVE:
                         # A finalized run must never reference mutable data;
                         # mirror finalize() for resources assigned in place.
-                        for slot, assignment in run.assignments.items():
-                            if slot.name not in assignments:
+                        for assignment in run.assignments.rows():
+                            if assignment.resource_slot.name not in assignments:
                                 continue
                             root = _resource_root(assignment.resource)
                             if root.status is LifecycleStatus.ARCHIVED:
@@ -1815,8 +1815,8 @@ class CommandService:
                 )
                 if decision is not None and decision.replayed:
                     replay_assignments = {
-                        slot.name: assignment.resource_id
-                        for slot, assignment in source.assignments.items()
+                        assignment.resource_slot.name: assignment.resource_id
+                        for assignment in source.assignments.rows()
                     }
                     replay_assignments.update(options.changes.assignments or {})
                     self._authorize_replay_assignments(
@@ -1846,8 +1846,8 @@ class CommandService:
                 session.add(copied)
                 session.flush()
                 assignments = {
-                    slot.name: assignment.resource_id
-                    for slot, assignment in source.assignments.items()
+                    assignment.resource_slot.name: assignment.resource_id
+                    for assignment in source.assignments.rows()
                 }
                 assignments.update(changes.assignments or {})
                 unknown_copies = (
@@ -1870,11 +1870,11 @@ class CommandService:
                 def copy_refinements(source_step, target_step):
                     if source_step.parent_id is None:
                         return  # Template steps inherit the effective run assignment.
-                    for assignment in source_step.assignments.values():
+                    for assignment in source_step.assignments.rows():
                         slot = assignment.resource_slot
-                        run_assignment = copied.assignments.get(slot)
+                        run_assignment = next(iter(copied.assignments_for(slot)), None)
                         resource_id = assignment.resource_id
-                        original = source.assignments.get(slot)
+                        original = next(iter(source.assignments_for(slot)), None)
                         if (
                             slot.name in (changes.assignments or {})
                             and slot.name not in resource_maps
@@ -2095,7 +2095,7 @@ class CommandService:
             slot = step.template.resource_slots.get(role)
             if slot is None:
                 raise CommandValidationError(f"Unknown step resource role {role!r}")
-            assignment = run.assignments.get(slot)
+            assignment = next(iter(run.assignments_for(slot)), None)
             resource = prepared_resources.get(resource_id)
             if assignment is None or resource is None:
                 raise CommandValidationError(
@@ -2116,7 +2116,7 @@ class CommandService:
                     "Child resource must be the assigned resource or its descendant"
                 )
             with session.no_autoflush:
-                existing = step.assignments.get(slot.id)
+                existing = next(iter(step.assignments_for(slot.id)), None)
                 if existing is not None:
                     existing.resource = resource
                 else:
@@ -2129,7 +2129,6 @@ class CommandService:
                         resource=resource,
                     )
                     session.add(assigned)
-                    step.assignments[slot.id] = assigned
 
     @staticmethod
     def _authorize_replay_assignments(
@@ -2218,13 +2217,8 @@ class CommandService:
                         session, resource, run.namespace
                     )
                 )
-            existing = run.assignments.get(slot)
-            if existing is not None and existing.resource_id != resource.id:
-                raise ValueError(
-                    f"Slot {slot.name} is already occupied in run {run.id}"
-                )
             with session.no_autoflush:
-                run.resources[slot] = resource
+                run.assign(slot, resource)
         return resource_maps
 
     @staticmethod

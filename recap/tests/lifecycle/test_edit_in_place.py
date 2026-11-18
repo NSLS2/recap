@@ -479,7 +479,7 @@ def _active_run_with_archived_assignment(factory):
         )
         session.add_all([process_template, held, fresh, archived, run])
         session.flush()
-        run.resources[process_template.resource_slots[0]] = held
+        run.assign(process_template.resource_slots[0], held)
         session.flush()
         run.finalize()
         for resource in (held, archived):

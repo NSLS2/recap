@@ -216,8 +216,8 @@ def test_resources_include_loads_assignment_keys_with_rows(loaded_plate):
         assert (
             next(
                 assignment.resource.id
-                for slot, assignment in run.assignments.items()
-                if slot.name == "plate"
+                for assignment in run.assignments.rows()
+                if assignment.resource_slot.name == "plate"
             )
             == graph.plate_id
         )

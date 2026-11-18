@@ -86,7 +86,7 @@ def test_unloaded_process_run_field_raises_when_configured(db_session):
 
 def test_unloaded_resource_field_warns_by_default(db_session):
     _, run = seed_process_run(db_session, name="warn-properties", with_resource=True)
-    resource = next(iter(run.resources.values()))
+    resource = next(run.assignments.rows()).resource
     loaded_resource = make_query(db_session).resources().filter(id=resource.id).first()
 
     assert loaded_resource is not None

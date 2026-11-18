@@ -267,17 +267,23 @@ class EntityBatchCollector:
             for step in steps.values():
                 self._enqueue(step, step_coverage)
         if coverage & {"resources", "assigned_resources"}:
+            if any(slot.multiple for slot in row.assignments):
+                raise ValueError("Many-slot wire serialization is not supported")
             self._named(
                 ref,
                 "assigned_resources",
                 {
                     assignment.resource_slot.name: assignment
-                    for assignment in row.assignments.values()
+                    for assignment in row.assignments.rows()
                 },
                 {"slot", "resource"},
             )
 
     def _expand_step(self, row, ref, requested):
+        if requested & {"resources", "resource_overrides"} and any(
+            slot.multiple for slot in row.template.resource_slots.values()
+        ):
+            raise ValueError("Many-slot wire serialization is not supported")
         if "template" in requested:
             self._single(
                 ref,
@@ -307,7 +313,8 @@ class EntityBatchCollector:
                 overrides = {
                     role: assignment.resource
                     for role, slot in row.template.resource_slots.items()
-                    if (assignment := row.assignments.get(slot.id)) is not None
+                    if (assignment := next(iter(row.assignments_for(slot.id)), None))
+                    is not None
                 }
             self._named(
                 ref,

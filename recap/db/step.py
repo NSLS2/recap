@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import ForeignKey, Index, UniqueConstraint, func, text
+from sqlalchemy import ForeignKey, Index, UniqueConstraint, event, func, text
 from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.orm import (
     Mapped,
@@ -12,12 +12,18 @@ from sqlalchemy.orm import (
     relationship,
 )
 
+from recap.db.assignment_collection import (
+    AssignmentCollection,
+    AssignmentGroup,
+    flatten_assignment_groups,
+)
 from recap.db.attribute import AttributeGroupTemplate, AttributeValue
 from recap.db.base import Base, TimestampMixin
 from recap.schemas.common import StepStatus
 
 if TYPE_CHECKING:
     from recap.db.process import ProcessRun, ResourceAssignment, ResourceSlot
+    from recap.db.resource import Resource
 
 
 def _reject_new(key, _value):
@@ -184,11 +190,11 @@ class Step(TimestampMixin, Base):
     children: Mapped[list["Step"]] = relationship(
         "Step", back_populates="parent", cascade="all, delete-orphan"
     )
-    assignments: Mapped[dict[UUID, "ResourceAssignment"]] = relationship(
+    assignments: Mapped[dict["ResourceSlot", AssignmentGroup]] = relationship(
         "ResourceAssignment",
         back_populates="step",
         cascade="all, delete-orphan",
-        collection_class=attribute_mapped_collection("resource_slot_id"),
+        collection_class=AssignmentCollection,
         primaryjoin="Step.id==ResourceAssignment.step_id",
     )
 
@@ -220,28 +226,23 @@ class Step(TimestampMixin, Base):
     def is_leaf(self) -> bool:
         return not self.next_steps
 
+    def assignments_for(self, slot_id: UUID) -> list["ResourceAssignment"]:
+        return list(self.assignments.for_slot_id(slot_id))
+
     @property
-    def resources(self):
-        slot_to_role = {
-            b.resource_slot_id: b.role for b in self.template.bindings.values()
-        }
+    def resources(self) -> dict[str, "Resource | list[Resource]"]:
         resources_by_role = {}
         if self.process_run is None:
             return resources_by_role
-
-        run_resources_by_slot_id = {
-            slot.id: assignment.resource
-            for slot, assignment in self.process_run.assignments.items()
-        }
-        for slot_id, role in slot_to_role.items():
-            resource = run_resources_by_slot_id.get(slot_id)
-            if resource is not None:
-                resources_by_role[role] = resource
-
-        # Child-step explicit assignments override run-level defaults per role.
-        for slot_id, assignment in self.assignments.items():
-            resources_by_role[slot_to_role.get(slot_id, str(slot_id))] = (
-                assignment.resource
-            )
-
+        for role, binding in self.template.bindings.items():
+            slot = binding.resource_slot
+            rows = self.assignments.get(slot) or self.process_run.assignments_for(slot)
+            if rows:
+                resources = [row.resource for row in rows]
+                resources_by_role[role] = resources if slot.multiple else resources[0]
         return resources_by_role
+
+
+event.listen(
+    Step.assignments, "bulk_replace", flatten_assignment_groups, include_key=True
+)

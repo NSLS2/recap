@@ -7,7 +7,6 @@ from recap.db.process import (
     Direction,
     ProcessRun,
     ProcessTemplate,
-    ResourceAssignment,
     ResourceSlot,
 )
 from recap.db.resource import Resource, ResourceTemplate, ResourceType
@@ -138,21 +137,19 @@ def test_process_run_validates_resource_assignments(db_session, namespace):
     )
     db_session.flush()
 
-    run.resources[slot] = matching_resource
+    run.assign(slot, matching_resource)
     db_session.flush()
-    assert run.assignments[slot].resource is matching_resource
+    assert run.assignments_for(slot)[0].resource is matching_resource
 
     with pytest.raises(ValueError):
-        run.resources[slot_two] = wrong_resource
+        run.assign(slot_two, wrong_resource)
 
     another_resource = Resource(
         namespace=namespace, name="Scope B", template=matching_template
     )
     db_session.add(another_resource)
     with pytest.raises(ValueError):
-        run.assignments[slot] = ResourceAssignment(
-            resource_slot=slot, resource=another_resource
-        )
+        run.assign(slot, another_resource)
 
 
 def test_step_initializes_parameters_from_template(db_session, namespace):

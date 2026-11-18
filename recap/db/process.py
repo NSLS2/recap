@@ -1,5 +1,6 @@
 import typing
 from collections import namedtuple
+from contextlib import nullcontext
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -11,12 +12,10 @@ from sqlalchemy import (
     event,
     inspect,
 )
-from sqlalchemy.ext import associationproxy
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import (
     Mapped,
     Session,
-    attribute_mapped_collection,
     mapped_collection,
     mapped_column,
     object_session,
@@ -25,6 +24,11 @@ from sqlalchemy.orm import (
 )
 from sqlalchemy.orm.collections import collection
 
+from recap.db.assignment_collection import (
+    AssignmentCollection,
+    AssignmentGroup,
+    flatten_assignment_groups,
+)
 from recap.db.namespace import Namespace
 from recap.db.step import Step, StepTemplate, StepTemplateEdge
 from recap.exceptions import DuplicateResourceError
@@ -176,19 +180,12 @@ class ProcessRun(RevisionedLifecycleMixin, TimestampMixin, Base):
     )
     template: Mapped[ProcessTemplate] = relationship()
 
-    assignments: Mapped[dict["ResourceSlot", "ResourceAssignment"]] = relationship(
+    assignments: Mapped[dict["ResourceSlot", AssignmentGroup]] = relationship(
         "ResourceAssignment",
         primaryjoin="and_(ProcessRun.id==ResourceAssignment.process_run_id, ResourceAssignment.step_id==None)",
         back_populates="process_run",
         cascade="all, delete-orphan",
-        collection_class=attribute_mapped_collection("resource_slot"),
-    )
-    resources = associationproxy.association_proxy(
-        "assignments",
-        "resource",
-        creator=lambda res_slot, resource: ResourceAssignment(
-            resource_slot=res_slot, resource=resource
-        ),
+        collection_class=AssignmentCollection,
     )
     steps: Mapped[dict[str, "Step"]] = relationship(
         back_populates="process_run",
@@ -216,16 +213,10 @@ class ProcessRun(RevisionedLifecycleMixin, TimestampMixin, Base):
             # from the final name instead of a default/None during construction.
             self.steps[step.name] = step
 
-    @validates("assignments")
-    def _check_assignment(self, key, assignment: "ResourceAssignment"):  # noqa
-        if assignment.process_run is None:
-            assignment.process_run = self
-        sess = object_session(self)
-        if sess is not None and assignment not in sess:
-            sess.add(assignment)
-        slot = assignment.resource_slot
-        resource = assignment.resource
+    def assignments_for(self, slot: ResourceSlot) -> list["ResourceAssignment"]:
+        return list(self.assignments.get(slot, ()))
 
+    def assign(self, slot: ResourceSlot, resource: "Resource") -> "ResourceAssignment":
         if slot.process_template is not self.template:
             raise ValueError(
                 f"Slot {slot.name} does not belong to process template {self.template.name}"
@@ -238,56 +229,53 @@ class ProcessRun(RevisionedLifecycleMixin, TimestampMixin, Base):
                 f"Resource {resource.name} does not match required type for slot {slot.name}"
             )
 
-        # Slot must not already be used in this run
-        for existing in self.assignments.values():
-            if existing is assignment:
-                continue
-            if existing.resource_slot_id == slot.id:
-                raise ValueError(
-                    f"Slot {slot.name} is already occupied in run {self.id}"
-                )
+        existing_rows = self.assignments.get(slot, ())
+        for existing in existing_rows:
+            if existing.resource is resource or (
+                resource.id is not None and existing.resource_id == resource.id
+            ):
+                return existing
+        if not slot.multiple and len(existing_rows) > 0:
+            raise ValueError(f"Slot {slot.name} is already occupied in run {self.id}")
 
-        # Auto-populate step-level assignments for steps bound to this slot.
-        # Explicit step assignments remain untouched and take precedence.
-        for step in self.steps.values():
-            bound_slot_ids = {
-                binding.resource_slot_id for binding in step.template.bindings.values()
-            }
-            if slot.id not in bound_slot_ids:
-                continue
-            if slot.id in step.assignments:
-                continue
-
-            if sess is not None:
-                with sess.no_autoflush:
-                    step_assignment = ResourceAssignment(
+        sess = object_session(self)
+        with sess.no_autoflush if sess is not None else nullcontext():
+            assignment = ResourceAssignment(resource_slot=slot, resource=resource)
+            self.assignments.add(assignment)
+            # Root steps mirror run defaults; children inherit until explicitly selected.
+            for step in self.steps.values():
+                if step.parent_id is not None or step.parent is not None:
+                    continue
+                if not any(
+                    binding.resource_slot is slot
+                    or (slot.id is not None and binding.resource_slot_id == slot.id)
+                    for binding in step.template.bindings.values()
+                ):
+                    continue
+                if any(
+                    row.resource is resource
+                    or (resource.id is not None and row.resource_id == resource.id)
+                    for row in step.assignments.get(slot, ())
+                ):
+                    continue
+                step.assignments.add(
+                    ResourceAssignment(
                         process_run=self,
                         resource_slot=slot,
                         resource_slot_id=slot.id,
-                        step=step,
                         step_id=step.id,
                         resource=resource,
                     )
-            else:
-                step_assignment = ResourceAssignment(
-                    process_run=self,
-                    resource_slot=slot,
-                    resource_slot_id=slot.id,
-                    step=step,
-                    step_id=step.id,
-                    resource=resource,
                 )
-            if sess is not None and step_assignment not in sess:
-                sess.add(step_assignment)
 
         return assignment
 
     @property
-    def assigned_resources(self):
-        ar = []
-        for resource_slot, resource in self.resources.items():
-            ar.append(AssignedResource(slot=resource_slot, resource=resource))
-        return ar
+    def assigned_resources(self) -> list[AssignedResource]:
+        return [
+            AssignedResource(slot=row.resource_slot, resource=row.resource)
+            for row in self.assignments.rows()
+        ]
 
     def finalize(self, *, bump_revision: bool = True):
         source_status = self.status or LifecycleStatus.MUTABLE
@@ -306,6 +294,11 @@ class ProcessRun(RevisionedLifecycleMixin, TimestampMixin, Base):
         self.status = LifecycleStatus.ARCHIVED
         if bump_revision and inspect(self).persistent and self.revision is not None:
             self.revision += 1
+
+
+event.listen(
+    ProcessRun.assignments, "bulk_replace", flatten_assignment_groups, include_key=True
+)
 
 
 @event.listens_for(ProcessTemplate, "before_update", propagate=True)
@@ -529,7 +522,7 @@ def _enforce_provenance_lifecycle(session, flush_context, instances):  # noqa: C
             continue
         if obj.template is not None:
             obj.template.activate()
-        for assignment in obj.assignments.values():
+        for assignment in obj.assignments.rows():
             if assignment.resource is not None:
                 _resource_root(assignment.resource).activate()
 
