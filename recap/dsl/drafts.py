@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from recap.schemas.attribute import AttributeTemplateValidator, TypeName
 from recap.utils.dsl import ReadOnlyMixin, read_only_view
@@ -56,7 +56,7 @@ def _draft_copy_memo(model: BaseModel) -> dict[int, BaseModel]:
             boundary = getattr(type(value), "_draft_shared_fields", frozenset())
             for name in type(value).model_fields:
                 visit(value.__dict__.get(name), external=name in boundary)
-        elif isinstance(value, (dict, list, tuple, set)):
+        elif isinstance(value, dict | list | tuple | set):
             key = (id(value), external)
             if key in visited:
                 return
@@ -99,6 +99,15 @@ class ResourceSlotDraft(DraftModel):
     direction: Direction
     required: bool = True
     create_resource_type: bool = False
+    multiple: bool = False
+
+    @model_serializer(mode="wrap")
+    def serialize_slot(self, handler):
+        data = handler(self)
+        if not self.multiple:
+            # Preserve existing single-slot payloads and idempotency fingerprints.
+            data.pop("multiple", None)
+        return data
 
 
 class StepTemplateDraft(DraftModel):

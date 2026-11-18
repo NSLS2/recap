@@ -145,6 +145,7 @@ class ResourceSlot(TimestampMixin, Base):
         Enum(Direction, name="direction_enum"), nullable=False
     )
     required: Mapped[bool] = mapped_column(default=True, server_default="1")
+    multiple: Mapped[bool] = mapped_column(default=False, server_default="0")
 
     __table_args__ = (
         UniqueConstraint(
@@ -392,7 +393,11 @@ class ResourceAssignment(TimestampMixin, Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "process_run_id", "resource_slot_id", "step_id", name="uq_run_slot_step"
+            "process_run_id",
+            "resource_slot_id",
+            "step_id",
+            "resource_id",
+            name="uq_run_slot_step_resource",
         ),
     )
 

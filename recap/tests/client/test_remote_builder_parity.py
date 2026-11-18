@@ -44,6 +44,50 @@ def seed_command_namespace(client):
     return scoped
 
 
+def test_slot_multiple_flag_has_local_remote_parity(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Pool", "1.0") as template:
+        template.add_resource_slot(
+            "samples",
+            "sample",
+            Direction.input,
+            create_resource_type=True,
+            multiple=True,
+        )
+        template.add_resource_slot(
+            "result", "file", Direction.output, create_resource_type=True
+        )
+    slots = {slot.name: slot for slot in template.template.resource_slots}
+    assert slots["samples"].multiple is True
+    assert slots["result"].multiple is False
+
+    with scoped.build_process_template(
+        process_template_id=template.template.id
+    ) as again:
+        assert not again.changes().fields
+        again.add_resource_slot("samples", "sample", Direction.input, multiple=True)
+        again.add_step("Collect").close_step()
+    assert {slot.name: slot.multiple for slot in again.template.resource_slots} == {
+        "samples": True,
+        "result": False,
+    }
+    with scoped.build_process_template(
+        process_template_id=template.template.id
+    ) as editor:
+        model = editor.get_model()
+        model.labels = ["edited"]
+        editor.set_model(model)
+    loaded = scoped.build_process_template(process_template_id=template.template.id)
+    assert {slot.name: slot.multiple for slot in loaded.template.resource_slots} == {
+        "samples": True,
+        "result": False,
+    }
+    with pytest.raises(ValueError, match="already exists with different"):
+        loaded.add_resource_slot("samples", "sample", Direction.input)
+    with pytest.raises(ValueError, match="already exists with different"):
+        loaded.add_resource_slot("result", "file", Direction.output, multiple=True)
+
+
 def test_unfinished_ancestor_objects_are_hidden_from_child_namespaces(command_client):
     command_client.create_namespace("beamline")
     command_client.create_namespace("beamline/amx")

@@ -441,6 +441,7 @@ class ResourceSlotSchema(CommonFields):
     resource_type: ResourceTypeSchema
     direction: Annotated[Direction, SIMPLE_FIELD]
     required: Annotated[bool, SIMPLE_FIELD] = True
+    multiple: Annotated[bool, SIMPLE_FIELD] = False
     _draft_shared_fields: ClassVar[frozenset[str]] = frozenset({"resource_type"})
 
 

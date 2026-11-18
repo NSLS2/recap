@@ -2403,6 +2403,7 @@ class CommandService:
                 resource_type=resource_type,
                 direction=slot_draft.direction,
                 required=slot_draft.required,
+                multiple=slot_draft.multiple,
             )
             template.resource_slots.append(slot)
             slots[slot_draft.name] = slot

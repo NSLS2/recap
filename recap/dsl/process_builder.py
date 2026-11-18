@@ -270,6 +270,7 @@ class ProcessTemplateBuilder:
         direction: Direction,
         create_resource_type=False,
         required: bool = True,
+        multiple: bool = False,
     ) -> "ProcessTemplateBuilder":
         """Add typed input/output resource slot after validating direction."""
         existing = next(
@@ -279,6 +280,7 @@ class ProcessTemplateBuilder:
             if (
                 existing.resource_type != resource_type
                 or existing.direction != direction
+                or existing.multiple != multiple
             ):
                 raise ValueError(
                     f"ResourceSlot {name} already exists with different type/direction"
@@ -291,6 +293,7 @@ class ProcessTemplateBuilder:
                 direction=direction,
                 create_resource_type=create_resource_type,
                 required=required,
+                multiple=multiple,
             )
         )
         return self
@@ -352,6 +355,7 @@ class ProcessTemplateBuilder:
                         resource_type=slot.resource_type.name,
                         direction=slot.direction,
                         required=slot.required,
+                        multiple=slot.multiple,
                     )
                     for slot in model.resource_slots
                 ],
@@ -418,6 +422,7 @@ class ProcessTemplateBuilder:
                 resource_type=slot.resource_type.name,
                 direction=slot.direction,
                 required=slot.required,
+                multiple=slot.multiple,
             )
             for slot in template.resource_slots
         ]
