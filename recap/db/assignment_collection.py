@@ -15,6 +15,17 @@ class AssignmentGroup(MutableSequence):
         self._orm_bound = getattr(owner, "_sa_adapter", None) is not None
         self.slot = slot
         self._rows = []
+        self._members = set()
+
+    def _attach(self, row, index=None):
+        if row in self._members:
+            return
+        self._rows.insert(len(self._rows) if index is None else index, row)
+        self._members.add(row)
+
+    def _detach(self, row):
+        self._rows.remove(row)
+        self._members.discard(row)
 
     def __len__(self):
         return len(self._rows)
@@ -38,12 +49,13 @@ class AssignmentGroup(MutableSequence):
         for row in rows:
             self._validate(row)
         rows = list(dict.fromkeys(rows))
-        old_rows = list(self._rows)
-        for row in old_rows:
-            if row not in rows:
+        wanted = set(rows)
+        current = set(self._members)
+        for row in list(self._rows):
+            if row not in wanted:
                 self._owner.remove(row)
         for row in rows:
-            if row not in old_rows:
+            if row not in current:
                 self._owner.add(row, group=self)
         self._rows[:] = rows
 
@@ -141,15 +153,13 @@ class AssignmentCollection(MutableMapping):
                 self._pending_slots.add(slot)
             else:
                 self._slots_by_id[slot.id] = slot
-        rows = self._groups[slot]._rows
-        if row not in rows:
-            rows.insert(len(rows) if index is None else index, row)
+        self._groups[slot]._attach(row, index=index)
 
     @collection.remover
     def remove(self, row):
         slot = row.resource_slot
         group = self._groups[slot]
-        group._rows.remove(row)
+        group._detach(row)
         if not group:
             del self._groups[slot]
             self._pending_slots.discard(slot)

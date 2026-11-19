@@ -276,6 +276,13 @@ def test_standalone_assignment_group_can_mutate_and_reuse_empty_selection(backen
     group.extend([second])
     group.reverse()
     group[:] = [first, second]
+    group.insert(0, second)
+    assert list(group) == [first, second]
+    missing = ResourceAssignment(resource_slot=slot)
+    with pytest.raises(ValueError):
+        collection.remove(missing)
+    group.append(first)
+    assert list(group) == [first, second]
     assert group.pop() is second
     group.remove(first)
     group.clear()
@@ -283,7 +290,72 @@ def test_standalone_assignment_group_can_mutate_and_reuse_empty_selection(backen
     group.append(second)
     assert collection[slot] is group
     assert list(group) == [second]
+    group.clear()
+    group.extend([first, second, first])
+    assert list(group) == [first, second]
     assert second.process_run is None
+
+
+@pytest.mark.parametrize("owner_kind", ["standalone", "run", "step"])
+def test_failed_group_insert_allows_retry(backend, owner_kind):
+    run, slot, first, _ = _run_with_slot(backend, multiple=True)
+    if owner_kind == "standalone":
+        owner = None
+        collection = AssignmentCollection()
+    else:
+        owner = run if owner_kind == "run" else next(iter(run.steps.values()))
+        collection = owner.assignments
+    group = collection.setdefault(slot, [])
+    row = ResourceAssignment(resource_slot=slot, resource=first)
+    if owner_kind == "step":
+        row.process_run = run
+
+    with pytest.raises(TypeError):
+        group.insert("bad-index", row)
+    assert list(group) == []
+    group.append(row)
+    group.append(row)
+    assert list(group) == [row]
+    assert collection[slot] is group
+    if owner is not None:
+        backlink = "process_run" if owner_kind == "run" else "step"
+        assert getattr(row, backlink) is owner
+        backend.session.flush()
+        row_id = row.id
+        backend.session.expire(owner, ["assignments"])
+        assert [item.id for item in owner.assignments[slot]] == [row_id]
+
+
+class _IdentityOnlyAssignment:
+    __hash__ = object.__hash__
+
+    def __init__(self, slot):
+        self.resource_slot = slot
+
+    def __eq__(self, other):
+        raise AssertionError("Assignment membership must not scan row equality")
+
+
+def test_group_add_deduplicates_without_equality_scans(backend):
+    _, slot, _, _ = _run_with_slot(backend, multiple=True)
+    collection = AssignmentCollection()
+    rows = [_IdentityOnlyAssignment(slot) for _ in range(50)]
+    for row in rows:
+        collection.add(row)
+    collection.add(rows[0])
+    assert [id(row) for row in collection[slot]] == [id(row) for row in rows]
+
+
+def test_group_replacement_preserves_order_without_equality_scans(backend, monkeypatch):
+    _, slot, _, _ = _run_with_slot(backend, multiple=True)
+    collection = AssignmentCollection()
+    rows = [_IdentityOnlyAssignment(slot) for _ in range(50)]
+    # Allow baseline construction so the regression isolates replacement scans.
+    with monkeypatch.context() as patch:
+        patch.setattr(_IdentityOnlyAssignment, "__eq__", object.__eq__)
+        collection[slot] = rows[:25]
+    collection[slot] = rows[::-1]
+    assert [id(row) for row in collection[slot]] == [id(row) for row in rows[::-1]]
 
 
 def test_group_keys_remain_valid_when_transient_slot_gets_an_id(backend):
@@ -396,17 +468,29 @@ def test_wrong_group_key_is_rejected_before_backlink_changes(backend):
     assert other_run.assignments_for(other_slot) == []
 
 
-def test_group_sequence_edits_preserve_row_membership(backend):
+@pytest.mark.parametrize("owner_kind", ["run", "step"])
+def test_group_sequence_edits_preserve_row_membership(backend, owner_kind):
     run, slot, first, second = _run_with_slot(backend, multiple=True)
-    first_row, second_row = run.assign(slot, first), run.assign(slot, second)
-    group = run.assignments[slot]
+    run.assign(slot, first)
+    run.assign(slot, second)
+    owner = run if owner_kind == "run" else next(iter(run.steps.values()))
+    backlink = "process_run" if owner_kind == "run" else "step"
+    group = owner.assignments[slot]
+    first_row, second_row = group
     group.reverse()
     assert list(group) == [second_row, first_row]
     group[:] = [first_row, second_row]
     group[0] = first_row
+    group.insert(0, second_row)
+    group[:] = [first_row, second_row, first_row]
     assert list(group) == [first_row, second_row]
-    assert first_row.process_run is run
-    assert second_row.process_run is run
+    del group[0]
+    assert getattr(first_row, backlink) is None
+    group.insert(0, first_row)
+    group.append(first_row)
+    assert list(group) == [first_row, second_row]
+    assert getattr(first_row, backlink) is owner
+    assert getattr(second_row, backlink) is owner
     backend.session.flush()
     first_id = first_row.id
     group[:1] = []
