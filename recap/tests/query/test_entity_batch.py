@@ -37,6 +37,7 @@ from recap.tests.helpers.entity_fixtures import (
     _seed_process_template,
     _seed_resource_graph,
     _seed_run_with_resource_chain,
+    seed_many_slot_run,
 )
 
 
@@ -58,6 +59,79 @@ def test_adjacency_contract_preserves_null_named_order_and_completeness():
     assert parsed.adjacency[2].targets == [second, first]
     with pytest.raises(ValidationError):
         EntityRef(kind="unknown", id=uuid4())
+
+
+@pytest.mark.parametrize(
+    "kind,relation",
+    [
+        ("resource", "children"),
+        ("resource", "properties"),
+        ("process_run", "steps"),
+        ("process_template", "step_templates"),
+        ("step_template", "resource_slots"),
+        ("step", "parameters"),
+        ("parameter", "values"),
+    ],
+)
+def test_named_adjacency_rejects_lists_outside_slot_relations(kind, relation):
+    with pytest.raises(ValidationError, match="List targets"):
+        NamedAdjacency(
+            source=EntityRef(kind=kind, id=uuid4()),
+            relation=relation,
+            targets={"unexpected": [EntityRef(kind="resource", id=uuid4())]},
+        )
+
+
+def test_many_slot_batch_survives_json_round_trip(db_session):
+    run = seed_many_slot_run(db_session)
+    collector = EntityBatchCollector()
+    collector.add_root(run, {"template", "steps", "resources"})
+    batch = collector.collect()
+    parsed = EntityBatch.model_validate(batch.model_dump(mode="json"))
+    assert parsed.adjacency == batch.adjacency
+    assert parsed.model_dump(mode="json") == batch.model_dump(mode="json")
+    assert EntityBatch.model_validate(parsed.model_dump(mode="json")) == parsed
+    edge = next(
+        edge
+        for edge in parsed.adjacency
+        if edge.source.id == run.id and edge.relation == "assigned_resources"
+    )
+    samples = edge.targets["samples"]
+    assert len(samples) == 2
+    assert len(set(samples)) == 2
+    assert edge.references() == [edge.targets["plate"], *samples]
+
+
+def test_single_slot_adjacency_shape_is_unchanged(db_session):
+    run = seed_many_slot_run(db_session)
+    collector = EntityBatchCollector()
+    collector.add_root(run, {"resources"})
+    edges = {
+        (edge.source.id, edge.relation): edge for edge in collector.collect().adjacency
+    }
+    assert isinstance(edges[run.id, "assigned_resources"].targets["plate"], EntityRef)
+    measure = run.steps["Measure"]
+    assert isinstance(edges[measure.id, "resources"].targets["container"], EntityRef)
+    child = next(iter(measure.children))
+    assert len(edges[child.id, "resources"].targets["inputs"]) == 1
+    assert len(edges[child.id, "resource_overrides"].targets["inputs"]) == 1
+
+
+def test_many_slot_persisted_batch_preserves_loaded_membership_and_order(db_session):
+    run = seed_many_slot_run(db_session)
+    slot = next(slot for slot in run.assignments if slot.name == "samples")
+    ids = {row.id for row in run.assignments[slot]}
+    db_session.expire_all()
+    loaded = [row.id for row in run.assignments[slot]]
+    assert set(loaded) == ids
+    collector = EntityBatchCollector()
+    collector.add_root(run, {"assigned_resources"})
+    edge = next(
+        edge
+        for edge in collector.collect().adjacency
+        if edge.relation == "assigned_resources"
+    )
+    assert [target.id for target in edge.targets["samples"]] == loaded
 
 
 def test_collector_merges_requested_coverage_and_preserves_root_order(db_session):

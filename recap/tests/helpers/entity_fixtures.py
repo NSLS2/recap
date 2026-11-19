@@ -59,6 +59,69 @@ def _seed_process_template(db_session):
     return process_template, step_template
 
 
+def seed_many_slot_run(session: Session) -> ProcessRun:
+    """Seed mixed cardinalities and an explicit child selection; caller owns commit."""
+    namespace = Namespace(path=f"entities/many-{uuid4().hex}", metadata_json={})
+    resource_type = ResourceType(name=f"many-resource-{uuid4().hex}")
+    resource_template = ResourceTemplate(name="Assets", namespace=namespace)
+    resource_template.types.append(resource_type)
+    template = ProcessTemplate(
+        name="Measure assets", version="1.0", namespace=namespace
+    )
+    measure = StepTemplate(name="Measure", process_template=template)
+    slots = {}
+    for name, role, multiple in (
+        ("plate", "container", False),
+        ("samples", "inputs", True),
+    ):
+        slot = ResourceSlot(
+            name=name,
+            process_template=template,
+            resource_type=resource_type,
+            direction=Direction.input,
+            multiple=multiple,
+        )
+        slots[name] = slot
+        StepTemplateResourceSlotBinding(
+            role=role, step_template=measure, resource_slot=slot
+        )
+    session.add_all([namespace, resource_type, resource_template, template])
+    session.flush()
+    resources = [
+        Resource(name=name, template=resource_template, namespace=namespace)
+        for name in ("Plate", "S1", "S2")
+    ]
+    run = ProcessRun(
+        name="Mixed slots",
+        description="Mixed cardinalities",
+        template=template,
+        namespace=namespace,
+    )
+    session.add_all([*resources, run])
+    session.flush()
+    run.assign(slots["plate"], resources[0])
+    run.assign(slots["samples"], resources[1])
+    run.assign(slots["samples"], resources[2])
+    with session.no_autoflush:
+        child = Step(
+            name="only S2",
+            template=measure,
+            parent=run.steps["Measure"],
+            process_run=run,
+        )
+        session.add(child)
+        session.add(
+            ResourceAssignment(
+                resource_slot=slots["samples"],
+                process_run=run,
+                step=child,
+                resource=resources[2],
+            )
+        )
+    session.flush()
+    return run
+
+
 @dataclass(frozen=True)
 class LoadedPlateGraph:
     """Detached identities for independently committed cold-session measurements."""

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from recap.db.attribute import AttributeGroupTemplate, AttributeTemplate, AttributeValue
 from recap.db.namespace import Namespace
@@ -167,10 +167,24 @@ class SingleAdjacency(Adjacency):
 
 class NamedAdjacency(Adjacency):
     shape: Literal["named"] = "named"
-    targets: dict[str, EntityRef]
+    targets: dict[str, EntityRef | list[EntityRef]]
+
+    @model_validator(mode="after")
+    def validate_list_relations(self):
+        if self.relation not in {
+            "assigned_resources",
+            "resources",
+            "resource_overrides",
+        } and any(isinstance(target, list) for target in self.targets.values()):
+            raise ValueError(f"List targets are not supported for {self.relation}")
+        return self
 
     def references(self) -> list[EntityRef]:
-        return list(self.targets.values())
+        return [
+            ref
+            for target in self.targets.values()
+            for ref in (target if isinstance(target, list) else [target])
+        ]
 
 
 class SequenceAdjacency(Adjacency):

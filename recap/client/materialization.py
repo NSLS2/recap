@@ -87,6 +87,11 @@ def _items(value):
     return value if isinstance(value, dict) else {}
 
 
+def _membership_key(item):
+    """Match relationship models by identity and scalar members by value."""
+    return (0, id(item)) if isinstance(item, BaseModel) else (1, item)
+
+
 class BatchMaterializer:
     """Apply a batch under the identity map's lock without recursive signatures.
 
@@ -117,17 +122,32 @@ class BatchMaterializer:
             key = (edge.source, edge.relation)
             if key in edges:
                 raise RecapProtocolError(f"Duplicate relationship: {edge.relation}")
-            policy = RELATIONS.get(edge.source.kind, {}).get(edge.relation)
-            if edge.source not in records or policy is None or policy[0] != edge.shape:
-                raise RecapProtocolError(f"Invalid relationship: {edge.relation}")
-            for target in edge.references():
-                if target not in records or target.kind != policy[1]:
-                    raise RecapProtocolError(
-                        f"Invalid relationship target: {edge.relation}"
-                    )
+            self._validate_edge(edge, records)
             edges[key] = edge
         self._validate_required_relations(records, edges)
         return records, edges
+
+    @staticmethod
+    def _validate_edge(edge, records):
+        policy = RELATIONS.get(edge.source.kind, {}).get(edge.relation)
+        if edge.source not in records or policy is None or policy[0] != edge.shape:
+            raise RecapProtocolError(f"Invalid relationship: {edge.relation}")
+        if (
+            isinstance(edge, NamedAdjacency)
+            and any(isinstance(target, list) for target in edge.targets.values())
+            and (edge.source.kind, edge.relation)
+            not in {
+                ("process_run", "assigned_resources"),
+                ("step", "resources"),
+                ("step", "resource_overrides"),
+            }
+        ):
+            raise RecapProtocolError(f"Invalid list relationship: {edge.relation}")
+        for target in edge.references():
+            if target not in records or target.kind != policy[1]:
+                raise RecapProtocolError(
+                    f"Invalid relationship target: {edge.relation}"
+                )
 
     def _validate_required_relations(self, records, edges):
         for ref in records:
@@ -219,6 +239,9 @@ class BatchMaterializer:
                     else AttributeValueSchema
                 )
             models[ref] = current or model_schema.model_construct(**fields[ref])
+            if ref.kind == "resource_assignment":
+                # Assignment row identity is internal, not a public schema field.
+                models[ref].__dict__["_assignment_id"] = ref.id
         self._reuse_owned(models, accepted, edges)
         self._reject_owned_steps(accepted, edges)
         # Attach all ordinary references before constructing dependent values.
@@ -234,7 +257,12 @@ class BatchMaterializer:
                 continue
             value = self._edge_value(edge, models)
             if relation == "resource_overrides":
-                value = {name: target.id for name, target in edge.targets.items()}
+                value = {
+                    name: [ref.id for ref in target]
+                    if isinstance(target, list)
+                    else target.id
+                    for name, target in edge.targets.items()
+                }
             self._assign_relation(model, relation, value, edge.complete)
         for ref in records:
             if accepted[ref] and ref.kind not in {
@@ -283,30 +311,51 @@ class BatchMaterializer:
         if isinstance(edge, SingleAdjacency):
             return None if edge.target is None else models[edge.target]
         if isinstance(edge, NamedAdjacency):
-            return {name: models[target] for name, target in edge.targets.items()}
+            return {
+                name: [models[ref] for ref in target]
+                if isinstance(target, list)
+                else models[target]
+                for name, target in edge.targets.items()
+            }
         return [models[target] for target in edge.targets]
 
-    @staticmethod
-    def _assign_relation(model, name, value, complete):
+    @classmethod
+    def _assign_relation(cls, model, name, value, complete):
         existing = model.__dict__.get(name)
         if isinstance(existing, BaseModel) and isinstance(value, dict):
             return  # Generated group/value containers are handled explicitly below.
         if isinstance(existing, dict) and isinstance(value, dict):
-            if complete:
-                for key in list(existing):
-                    if key not in value:
-                        del existing[key]
-            existing.update(value)
+            cls._merge_named_membership(existing, value, complete)
         elif isinstance(existing, list) and isinstance(value, list):
-            if complete:
-                existing[:] = value
-            else:
-                for item in value:
-                    if not any(item is current for current in existing):
-                        existing.append(item)
+            cls._merge_sequence_membership(existing, value, complete)
         else:
             model.__dict__[name] = value
         model.__pydantic_fields_set__.add(name)
+
+    @classmethod
+    def _merge_named_membership(cls, existing, value, complete):
+        if complete:
+            for key in list(existing):
+                if key not in value:
+                    del existing[key]
+        for key, incoming in value.items():
+            current = existing.get(key)
+            if isinstance(current, list) and isinstance(incoming, list):
+                cls._merge_sequence_membership(current, incoming, complete)
+            else:
+                existing[key] = incoming
+
+    @staticmethod
+    def _merge_sequence_membership(existing, value, complete):
+        if complete:
+            existing[:] = value
+        else:
+            seen = {_membership_key(item) for item in existing}
+            for item in value:
+                key = _membership_key(item)
+                if key not in seen:
+                    existing.append(item)
+                    seen.add(key)
 
     @staticmethod
     def _reuse_owned(models, accepted, edges):
@@ -318,22 +367,38 @@ class BatchMaterializer:
                 "assigned_resources",
             }:
                 continue
+            if (
+                relation == "assigned_resources"
+                and not edge.loaded
+                and models[source].__dict__.get(relation) is not None
+            ):
+                # Ignored owning edges must not expose cached views to nested updates.
+                continue
             existing = _items(models[source].__dict__.get(relation))
-            for name, ref in edge.targets.items():
-                current = existing.get(name)
-                if current is None:
-                    current = next(
-                        (
-                            group
-                            for group in existing.values()
-                            if getattr(group, "id", None) == ref.id
-                        ),
-                        None,
-                    )
-                if current is not None and (getattr(current, "id", ref.id) == ref.id):
-                    models[ref] = current
-                if not accepted[source]:
-                    accepted[ref] = False
+            by_id = {
+                getattr(
+                    item,
+                    "_assignment_id" if relation == "assigned_resources" else "id",
+                    None,
+                ): item
+                for value in existing.values()
+                for item in (value if isinstance(value, list) else [value])
+            }
+            for name, target in edge.targets.items():
+                for ref in target if isinstance(target, list) else [target]:
+                    current = by_id.get(ref.id)
+                    # Generated group containers can omit IDs; assignment views cannot.
+                    if current is None and relation != "assigned_resources":
+                        candidate = existing.get(name)
+                        if (
+                            candidate is not None
+                            and getattr(candidate, "id", ref.id) == ref.id
+                        ):
+                            current = candidate
+                    if current is not None:
+                        models[ref] = current
+                    if not accepted[source]:
+                        accepted[ref] = False
 
     @staticmethod
     def _reject_owned_steps(accepted, edges):

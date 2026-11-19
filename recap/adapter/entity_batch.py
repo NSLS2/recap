@@ -127,7 +127,12 @@ class EntityBatchCollector:
         )
 
     def _named(self, source, relation, rows, requested=frozenset()):
-        targets = {name: self._enqueue(row, requested) for name, row in rows.items()}
+        targets = {
+            name: [self._enqueue(item, requested) for item in row]
+            if isinstance(row, list)
+            else self._enqueue(row, requested)
+            for name, row in rows.items()
+        }
         self._edges[source, relation] = NamedAdjacency(
             source=source, relation=relation, targets=targets
         )
@@ -267,23 +272,17 @@ class EntityBatchCollector:
             for step in steps.values():
                 self._enqueue(step, step_coverage)
         if coverage & {"resources", "assigned_resources"}:
-            if any(slot.multiple for slot in row.assignments):
-                raise ValueError("Many-slot wire serialization is not supported")
             self._named(
                 ref,
                 "assigned_resources",
                 {
-                    assignment.resource_slot.name: assignment
-                    for assignment in row.assignments.rows()
+                    slot.name: list(assignments) if slot.multiple else assignments[0]
+                    for slot, assignments in row.assignments.items()
                 },
                 {"slot", "resource"},
             )
 
     def _expand_step(self, row, ref, requested):
-        if requested & {"resources", "resource_overrides"} and any(
-            slot.multiple for slot in row.template.resource_slots.values()
-        ):
-            raise ValueError("Many-slot wire serialization is not supported")
         if "template" in requested:
             self._single(
                 ref,
@@ -311,10 +310,11 @@ class EntityBatchCollector:
             overrides = {}
             if row.parent_id is not None:
                 overrides = {
-                    role: assignment.resource
+                    role: [assignment.resource for assignment in assignments]
+                    if slot.multiple
+                    else assignments[0].resource
                     for role, slot in row.template.resource_slots.items()
-                    if (assignment := next(iter(row.assignments_for(slot.id)), None))
-                    is not None
+                    if (assignments := row.assignments.get(slot))
                 }
             self._named(
                 ref,

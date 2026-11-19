@@ -369,8 +369,10 @@ class StepSchema(LoadAwareMixin, CommonFields):
     process_run_id: Annotated[UUID | None, SIMPLE_FIELD] = None
     parent_id: Annotated[UUID | None, SIMPLE_FIELD] = None
     children: dict[str, "StepSchema"] = Field(default_factory=dict)
-    resources: dict[str, "ResourceSchema"] = Field(default_factory=dict)
-    resource_overrides: dict[str, UUID] = Field(default_factory=dict)
+    resources: dict[str, ResourceSchema | list[ResourceSchema]] = Field(
+        default_factory=dict
+    )
+    resource_overrides: dict[str, UUID | list[UUID]] = Field(default_factory=dict)
     _parameters_dirty: bool = PrivateAttr(default=False)
     _draft_shared_fields: ClassVar[frozenset[str]] = frozenset(
         {"template", "resources"}
@@ -503,7 +505,10 @@ class StepSchema(LoadAwareMixin, CommonFields):
             parameters=parameters,
             process_run_id=self.process_run_id,
             parent_id=self.id,
-            resources=dict(self.resources),
+            resources={
+                role: list(value) if isinstance(value, list) else value
+                for role, value in self.resources.items()
+            },
             children={},
             state=StepStatus.PENDING,
         )

@@ -1,5 +1,7 @@
+from uuid import UUID
+
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from recap.adapter.entity_batch import EntityBatchCollector
 from recap.adapter.entity_records import EntityRef, SingleAdjacency
@@ -12,10 +14,11 @@ from recap.client.identity import IdentityMap
 from recap.client.materialization import BatchMaterializer
 from recap.exceptions import RecapProtocolError
 from recap.schemas.process import ProcessRunSchema
-from recap.schemas.resource import ResourceSchema
+from recap.schemas.resource import ResourceAssignmentSchema, ResourceSchema
 from recap.tests.helpers.entity_fixtures import (
     _seed_resource_graph,
     _seed_run_with_resource_chain,
+    seed_many_slot_run,
 )
 
 
@@ -43,6 +46,493 @@ def _batch(parent, *, requested=None):
 
     with object_session(parent).no_autoflush:
         return collector.collect()
+
+
+def _many_batch(run):
+    return _batch(run, requested={"template", "steps", "resources"})
+
+
+class _CountingMember:
+    comparisons = 0
+
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        return hash(self.value)
+
+    def __eq__(self, other):
+        type(self).comparisons += 1
+        return isinstance(other, _CountingMember) and self.value == other.value
+
+
+def test_incomplete_sequence_merge_has_linear_equality_cost():
+    existing = [_CountingMember(value) for value in range(200)]
+    original = tuple(existing)
+    incoming = [_CountingMember(value) for value in range(100, 300)]
+    container = {"slot": existing}
+    _CountingMember.comparisons = 0
+
+    BatchMaterializer._merge_named_membership(container, {"slot": incoming}, False)
+
+    assert container["slot"] is existing
+    assert [member.value for member in existing] == list(range(300))
+    assert all(old is new for old, new in zip(original, existing[:200], strict=True))
+    assert _CountingMember.comparisons <= 400
+
+
+def test_incomplete_sequence_merge_distinguishes_equal_models_by_identity():
+    class _Member(BaseModel):
+        name: str
+
+    first = _Member(name="same")
+    twin = _Member(name="same")
+    existing = [first]
+
+    BatchMaterializer._merge_sequence_membership(existing, [first, twin, twin], False)
+
+    assert len(existing) == 2
+    assert existing[0] is first
+    assert existing[1] is twin
+
+
+def test_incomplete_sequence_merge_tags_model_identity_separately_from_scalars():
+    class _Member(BaseModel):
+        name: str
+
+    member = _Member(name="member")
+    existing = [member]
+
+    BatchMaterializer._merge_sequence_membership(existing, [id(member)], False)
+
+    assert len(existing) == 2
+    assert existing[0] is member
+    assert existing[1] == id(member)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_sequence_merge_matches_distinct_uuid_instances_by_value(complete):
+    first = UUID(int=1)
+    equal = UUID(int=1)
+    second = UUID(int=2)
+    third = UUID(int=3)
+    existing = [first, second]
+    container = {"slot": existing}
+
+    BatchMaterializer._merge_named_membership(
+        container, {"slot": [equal, third, third]}, complete
+    )
+
+    assert container["slot"] is existing
+    if complete:
+        assert existing == [equal, third, third]
+        assert existing[0] is equal
+    else:
+        assert existing == [first, second, third]
+        assert existing[0] is first
+        assert existing[1] is second
+
+
+def test_many_slot_run_materializes_lists(db_session, materializer):
+    run = seed_many_slot_run(db_session)
+    model = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    assert isinstance(model.assigned_resources["plate"], ResourceAssignmentSchema)
+    assert [a.resource.name for a in model.assigned_resources["samples"]] == [
+        "S1",
+        "S2",
+    ]
+    measure = model.steps["Measure"]
+    assert measure.resources["container"].name == "Plate"
+    assert [r.name for r in measure.resources["inputs"]] == ["S1", "S2"]
+    child = measure["only S2"]
+    assert [r.name for r in child.resources["inputs"]] == ["S2"]
+    assert child.resource_overrides == {"inputs": [child.resources["inputs"][0].id]}
+    assert measure.resource_overrides == {}
+    assert child.resources["container"] is measure.resources["container"]
+    assert measure.resources["inputs"][1] is child.resources["inputs"][0]
+    assert (
+        model.assigned_resources["samples"][0].resource
+        is measure.resources["inputs"][0]
+    )
+
+
+def test_many_slot_length_one_run_still_materializes_lists(db_session, materializer):
+    run = seed_many_slot_run(db_session)
+    slot = next(slot for slot in run.assignments if slot.name == "samples")
+    second = run.assignments[slot][1]
+    run.assignments[slot].remove(second)
+    run.steps["Measure"].assignments[slot].pop()
+    db_session.flush()
+    model = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    assert [a.resource.name for a in model.assigned_resources["samples"]] == ["S1"]
+    assert [r.name for r in model.steps["Measure"].resources["inputs"]] == ["S1"]
+    parsed = ProcessRunSchema.model_validate_json(model.model_dump_json())
+    assert [a.resource.name for a in parsed.assigned_resources["samples"]] == ["S1"]
+
+
+def test_many_slot_inherited_child_has_no_override(db_session, materializer):
+    from recap.db.step import Step
+
+    run = seed_many_slot_run(db_session)
+    root = run.steps["Measure"]
+    with db_session.no_autoflush:
+        child = Step(
+            name="inherited", template=root.template, parent=root, process_run=run
+        )
+        db_session.add(child)
+    db_session.flush()
+    model = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    measure = model.steps["Measure"]
+    inherited = measure["inherited"]
+    assert [r.name for r in inherited.resources["inputs"]] == ["S1", "S2"]
+    assert inherited.resource_overrides == {}
+    assert inherited.resources["inputs"][0] is measure.resources["inputs"][0]
+
+
+def test_generated_child_does_not_share_its_parents_list(db_session, materializer):
+    run = seed_many_slot_run(db_session)
+    measure = materializer.materialize(ProcessRunSchema, _many_batch(run))[0].steps[
+        "Measure"
+    ]
+    child = measure.generate_child(name="copy")
+    assert child.resources["inputs"] is not measure.resources["inputs"]
+    assert child.resources["inputs"][0] is measure.resources["inputs"][0]
+    assert child.resources["container"] is measure.resources["container"]
+    child.resources["inputs"].pop()
+    assert len(measure.resources["inputs"]) == 2
+    assert child.resource_overrides == {}
+
+
+def test_many_slot_schema_json_and_orm_coercion_preserve_cardinality(
+    db_session, materializer
+):
+    run = seed_many_slot_run(db_session)
+    model = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    payload = model.model_dump(mode="json")
+    assert isinstance(payload["assigned_resources"]["plate"], dict)
+    assert isinstance(payload["steps"]["Measure"]["resources"]["container"], dict)
+    assert len(payload["assigned_resources"]["samples"]) == 2
+    assert (
+        len(payload["steps"]["Measure"]["children"]["only S2"]["resources"]["inputs"])
+        == 1
+    )
+    parsed = ProcessRunSchema.model_validate_json(model.model_dump_json())
+    assert parsed.model_dump(mode="json") == payload
+    coerced = ProcessRunSchema.model_validate(
+        {
+            **payload,
+            "assigned_resources": run.assigned_resources,
+        }
+    )
+    assert isinstance(coerced.assigned_resources["plate"], ResourceAssignmentSchema)
+    assert [a.resource.name for a in coerced.assigned_resources["samples"]] == [
+        "S1",
+        "S2",
+    ]
+
+
+def test_many_slot_assignment_views_reuse_identity_across_reads(
+    db_session, materializer
+):
+    run = seed_many_slot_run(db_session)
+    model = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    assignments = list(model.assigned_resources["samples"])
+    single = model.assigned_resources["plate"]
+    resource = assignments[0].resource
+    assert (
+        materializer.materialize(
+            ResourceSchema,
+            _batch(
+                run.assignments_for(
+                    next(slot for slot in run.assignments if slot.name == "samples")
+                )[0].resource
+            ),
+        )[0]
+        is resource
+    )
+    refreshed = materializer.materialize(ProcessRunSchema, _many_batch(run))[0]
+    assert refreshed is model
+    assert all(
+        old is new
+        for old, new in zip(
+            assignments, refreshed.assigned_resources["samples"], strict=True
+        )
+    )
+    assert refreshed.steps["Measure"].resources["inputs"][0] is resource
+    assert refreshed.assigned_resources["plate"] is single
+    reordered = _many_batch(run)
+    edge = next(
+        edge for edge in reordered.adjacency if edge.relation == "assigned_resources"
+    )
+    edge.targets["samples"].reverse()
+    materializer.materialize(ProcessRunSchema, reordered)
+    assert model.assigned_resources["samples"][0] is assignments[1]
+    assert model.assigned_resources["samples"][1] is assignments[0]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_many_slot_partial_membership_preserves_or_replaces(
+    db_session, materializer, complete
+):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    model = materializer.materialize(ProcessRunSchema, batch)[0]
+    originals = list(model.assigned_resources["samples"])
+    for edge in batch.adjacency:
+        if edge.source.id == run.id and edge.relation == "assigned_resources":
+            edge.targets = {"samples": edge.targets["samples"][1:]}
+            edge.complete = complete
+        if edge.source.id == run.steps["Measure"].id and edge.relation == "resources":
+            edge.targets = {"inputs": edge.targets["inputs"][1:]}
+            edge.complete = complete
+    materializer.materialize(ProcessRunSchema, batch)
+    assert [a.resource.name for a in model.assigned_resources["samples"]] == (
+        ["S2"] if complete else ["S1", "S2"]
+    )
+    assert [r.name for r in model.steps["Measure"].resources["inputs"]] == (
+        ["S2"] if complete else ["S1", "S2"]
+    )
+    assert ("plate" in model.assigned_resources) is not complete
+    assert model.assigned_resources["samples"][-1] is originals[-1]
+
+
+def test_many_slot_incomplete_batch_extends_selection_without_duplicates(
+    db_session, materializer
+):
+    run = seed_many_slot_run(db_session)
+    first_batch = _many_batch(run)
+    edge = next(
+        edge for edge in first_batch.adjacency if edge.relation == "assigned_resources"
+    )
+    edge.targets["samples"] = edge.targets["samples"][:1]
+    model = materializer.materialize(ProcessRunSchema, first_batch)[0]
+    assignment = model.assigned_resources["samples"][0]
+    full = _many_batch(run)
+    edge = next(
+        edge for edge in full.adjacency if edge.relation == "assigned_resources"
+    )
+    edge.complete = False
+    materializer.materialize(ProcessRunSchema, full)
+    materializer.materialize(ProcessRunSchema, full)
+    assert [a.resource.name for a in model.assigned_resources["samples"]] == [
+        "S1",
+        "S2",
+    ]
+    assert model.assigned_resources["samples"][0] is assignment
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_many_slot_override_membership_merges_ids(db_session, materializer, complete):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    model = materializer.materialize(ProcessRunSchema, batch)[0]
+    measure = model.steps["Measure"]
+    child = measure["only S2"]
+    edge = next(
+        edge
+        for edge in batch.adjacency
+        if edge.relation == "resource_overrides" and edge.targets
+    )
+    first_resource = next(
+        record
+        for record in batch.entities
+        if record.kind == "resource" and record.fields["name"] == "S1"
+    )
+    edge.targets["inputs"] = [EntityRef(kind="resource", id=first_resource.id)]
+    edge.complete = complete
+    materializer.materialize(ProcessRunSchema, batch)
+    materializer.materialize(ProcessRunSchema, batch)
+    expected = (
+        [measure.resources["inputs"][0].id]
+        if complete
+        else [measure.resources["inputs"][1].id, measure.resources["inputs"][0].id]
+    )
+    assert child.resource_overrides == {"inputs": expected}
+
+
+def test_many_slot_stale_and_unloaded_batches_preserve_cached_state(
+    db_session, materializer
+):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    model = materializer.materialize(ProcessRunSchema, batch)[0]
+    assignment = model.assigned_resources["samples"][0]
+    resource = assignment.resource
+    for record in batch.entities:
+        if record.kind in {"process_run", "resource"}:
+            record.revision -= 1
+            record.fields["name"] = "stale"
+        if record.kind == "step":
+            record.fields["name"] = "stale"
+    for edge in batch.adjacency:
+        if edge.relation in {"assigned_resources", "resources", "resource_overrides"}:
+            edge.targets = {}
+    materializer.materialize(ProcessRunSchema, batch)
+    assert model.assigned_resources["samples"][0] is assignment
+
+    assert assignment.resource is resource
+    assert resource.name == "S1"
+    assert model.steps["Measure"]["only S2"].resource_overrides == {
+        "inputs": [model.steps["Measure"].resources["inputs"][1].id]
+    }
+    batch = _many_batch(run)
+    for edge in batch.adjacency:
+        if edge.relation in {"assigned_resources", "resources", "resource_overrides"}:
+            edge.loaded = False
+            edge.targets = {}
+    materializer.materialize(ProcessRunSchema, batch)
+    assert model.assigned_resources["samples"][0] is assignment
+
+
+def test_many_slot_stale_assignment_edges_do_not_change_owned_views(
+    db_session, materializer
+):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    model = materializer.materialize(ProcessRunSchema, batch)[0]
+    assignment = model.assigned_resources["samples"][0]
+    run_record = next(
+        record for record in batch.entities if record.kind == "process_run"
+    )
+    run_record.revision -= 1
+    assignment_edge = next(
+        edge for edge in batch.adjacency if edge.relation == "assigned_resources"
+    )
+    first_ref, second_ref = assignment_edge.targets["samples"]
+    second_resource = next(
+        edge.target
+        for edge in batch.adjacency
+        if edge.source == second_ref and edge.relation == "resource"
+    )
+    edge = next(
+        edge
+        for edge in batch.adjacency
+        if edge.source == first_ref and edge.relation == "resource"
+    )
+    edge.target = second_resource
+    materializer.materialize(ProcessRunSchema, batch)
+    assert model.assigned_resources["samples"][0] is assignment
+    assert assignment.resource.name == "S1"
+
+
+@pytest.mark.parametrize("slot_name", ["plate", "samples"])
+@pytest.mark.parametrize("coverage", ["unloaded", "loaded", "stale_loaded"])
+def test_assignment_refresh_respects_owning_edge_coverage(
+    db_session, materializer, slot_name, coverage
+):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    model = materializer.materialize(ProcessRunSchema, batch)[0]
+    container = model.assigned_resources
+    selection = container[slot_name]
+    assignments = list(selection) if isinstance(selection, list) else [selection]
+    assignment = assignments[0]
+    original_resource = assignment.resource
+    membership = tuple(container)
+    owning_edge = next(
+        edge for edge in batch.adjacency if edge.relation == "assigned_resources"
+    )
+    target = owning_edge.targets[slot_name]
+    assignment_ref = target[0] if isinstance(target, list) else target
+    resource_edge = next(
+        edge
+        for edge in batch.adjacency
+        if edge.source == assignment_ref and edge.relation == "resource"
+    )
+    replacement = next(
+        record
+        for record in batch.entities
+        if record.kind == "resource" and record.fields["name"] == "S2"
+    )
+    resource_edge.target = EntityRef(kind="resource", id=replacement.id)
+    assert resource_edge.loaded
+    owning_edge.loaded = coverage != "unloaded"
+    if coverage == "stale_loaded":
+        run_record = next(
+            record for record in batch.entities if record.kind == "process_run"
+        )
+        run_record.revision -= 1
+
+    refreshed = materializer.materialize(ProcessRunSchema, batch)[0]
+
+    assert refreshed is model
+    assert model.assigned_resources is container
+    assert tuple(container) == membership
+    assert container[slot_name] is selection
+    current = list(selection) if isinstance(selection, list) else [selection]
+    assert len(current) == len(assignments)
+    assert all(old is new for old, new in zip(assignments, current, strict=True))
+    if coverage == "loaded":
+        assert assignment.resource.id == replacement.id
+        assert (
+            assignment.resource
+            is model.steps["Measure"]["only S2"].resources["inputs"][0]
+        )
+    else:
+        assert assignment.resource is original_resource
+        assert assignment.resource.name == ("Plate" if slot_name == "plate" else "S1")
+
+
+def test_many_slot_reads_have_local_rest_parity(read_client, read_client_pair):
+    local, _ = read_client_pair
+    with local.connection_state.backend.reader._session_scope() as session:
+        run = seed_many_slot_run(session)
+        run.namespace.path = f"{local.namespace_path}/{run.namespace.path}"
+        for assignment in run.assignments.rows():
+            assignment.resource.activate()
+        run.finalize()
+        run_id, path = run.id, run.namespace.path
+        session.commit()
+    scoped = read_client.namespace(path.removeprefix(f"{local.namespace_path}/"))
+    query = scoped.query_maker()
+    model = query.process_runs(load="eager").filter(id=run_id).first()
+    assert isinstance(model.assigned_resources["plate"], ResourceAssignmentSchema)
+    assignments = model.assigned_resources["samples"]
+    assert {a.resource.name for a in assignments} == {"S1", "S2"}
+    assert len(assignments) == 2
+    measure = model.steps["Measure"]
+    assert len(measure.resources["inputs"]) == 2
+    child = measure["only S2"]
+    assert [r.name for r in child.resources["inputs"]] == ["S2"]
+    assert child.resource_overrides == {"inputs": [child.resources["inputs"][0].id]}
+    direct = query.resources().filter(id=child.resources["inputs"][0].id).first()
+    assert direct is child.resources["inputs"][0]
+    cached = {a.resource.name: a for a in assignments}
+    refreshed = query.process_runs(load="eager").filter(id=run_id).first()
+    assert refreshed is model
+    assert all(
+        cached[a.resource.name] is a for a in refreshed.assigned_resources["samples"]
+    )
+
+
+@pytest.mark.parametrize("relation", ["children", "properties"])
+def test_many_slot_lists_rejected_for_non_slot_relations(
+    db_session, materializer, relation
+):
+    parent, _, _, _ = _seed_resource_graph(db_session)
+    batch = _batch(parent)
+    edge = next(
+        edge
+        for edge in batch.adjacency
+        if edge.source.id == parent.id and edge.relation == relation
+    )
+    edge.targets = {name: [target] for name, target in edge.targets.items()}
+    with pytest.raises((ValidationError, RecapProtocolError)):
+        materializer.materialize(ResourceSchema, batch)
+    assert materializer.identity_map.get(("resource", parent.id)) is None
+
+
+@pytest.mark.parametrize(
+    "relation", ["assigned_resources", "resources", "resource_overrides"]
+)
+def test_many_slot_wrong_target_kinds_rejected(db_session, materializer, relation):
+    run = seed_many_slot_run(db_session)
+    batch = _many_batch(run)
+    edge = next(edge for edge in batch.adjacency if edge.relation == relation)
+    edge.targets = {"bad": [batch.roots[0]]}
+    with pytest.raises(RecapProtocolError, match="target"):
+        materializer.materialize(ProcessRunSchema, batch)
+    assert materializer.identity_map.get(("process_run", run.id)) is None
 
 
 def test_batch_materialization_preserves_cycles_identity_and_typed_values(

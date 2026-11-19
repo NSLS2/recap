@@ -147,7 +147,9 @@ class ProcessRunSchema(LoadAwareMixin, NamespaceOwnedFields):
     copied_from_id: Annotated[UUID | None, SIMPLE_FIELD] = None
     template: ProcessTemplateSchema | None = None
     steps: dict[str, StepSchema] = {}
-    assigned_resources: dict[str, ResourceAssignmentSchema] = {}
+    assigned_resources: dict[
+        str, ResourceAssignmentSchema | list[ResourceAssignmentSchema]
+    ] = {}
     _draft_shared_fields: ClassVar[frozenset[str]] = frozenset({"template"})
     model_config = ConfigDict(arbitrary_types_allowed=True, from_attributes=True)
     _relation_fields = frozenset({"template", "steps", "assigned_resources"})
@@ -167,9 +169,15 @@ class ProcessRunSchema(LoadAwareMixin, NamespaceOwnedFields):
     @field_validator("assigned_resources", mode="before")
     @classmethod
     def _coerce_assigned_resources(cls, v):
-        """Convert a list of assignments (from the ORM) into a slot-name-keyed dict."""
+        """Group legacy ORM projections by slot while keeping singleton slots scalar."""
         if isinstance(v, list):
-            return {item.slot.name: item for item in v}
+            grouped = {}
+            for item in v:
+                if item.slot.multiple:
+                    grouped.setdefault(item.slot.name, []).append(item)
+                else:
+                    grouped[item.slot.name] = item
+            return grouped
         return v
 
     def set_loaded_relations(

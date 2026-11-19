@@ -472,19 +472,23 @@ def test_assignment_can_reference_an_immutable_resource(backend):
 
 
 @pytest.mark.parametrize("relation", ["resources", "assigned_resources"])
-def test_collector_rejects_many_slot_wire_shape(backend, relation):
+def test_collector_preserves_many_slot_wire_shape(backend, relation):
     run, slot, first, second = _run_with_slot(backend, multiple=True)
     run.assign(slot, first)
     run.assign(slot, second)
     backend.session.flush()
     collector = EntityBatchCollector()
     collector.add_root(run, {relation})
-    with pytest.raises(ValueError, match="Many-slot.*not supported"):
-        collector.collect()
+    batch = collector.collect()
+    edge = next(
+        edge for edge in batch.adjacency if edge.relation == "assigned_resources"
+    )
+    assert len(edge.targets[slot.name]) == 2
+    assert len(set(edge.targets[slot.name])) == 2
 
 
 @pytest.mark.parametrize("relation", ["resources", "resource_overrides"])
-def test_collector_rejects_many_slot_child_wire_shape(backend, relation):
+def test_collector_preserves_many_slot_child_wire_shape(backend, relation):
     run, slot, first, _ = _run_with_slot(backend, multiple=True)
     run.assign(slot, first)
     root = next(iter(run.steps.values()))
@@ -498,8 +502,13 @@ def test_collector_rejects_many_slot_child_wire_shape(backend, relation):
     backend.session.flush()
     collector = EntityBatchCollector()
     collector.add_root(child, {relation})
-    with pytest.raises(ValueError, match="Many-slot.*not supported"):
-        collector.collect()
+    batch = collector.collect()
+    edge = next(
+        edge
+        for edge in batch.adjacency
+        if edge.source.id == child.id and edge.relation == relation
+    )
+    assert [target.id for target in edge.targets["inputs"]] == [first.id]
 
 
 def test_assign_resource_prevents_duplicate_slot_usage(client):

@@ -125,7 +125,11 @@ class _GraphPreparation(EntityBatchCollector):
 
     def _named(self, source, relation, rows, requested=frozenset()):
         for row in rows.values():
-            self._enqueue(row, requested)
+            if isinstance(row, list):
+                for item in row:
+                    self._enqueue(item, requested)
+            else:
+                self._enqueue(row, requested)
 
     def _sequence(self, source, relation, rows, requested=frozenset()):
         for row in rows:

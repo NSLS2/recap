@@ -68,6 +68,12 @@ PRELOAD_STATEMENTS = {
     ],
     (ProcessRunSchema, "steps"): [
         chain_load(ProcessRun.steps, Step.assignments, ResourceAssignment.resource),
+        chain_load(
+            ProcessRun.steps,
+            Step.assignments,
+            ResourceAssignment.resource_slot,
+            joined=(ResourceAssignment.resource_slot,),
+        ),
         chain_load(ProcessRun.steps, Step.children),
         chain_load(
             ProcessRun.steps,
