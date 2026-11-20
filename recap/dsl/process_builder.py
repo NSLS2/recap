@@ -19,6 +19,7 @@ from recap.commands.models import (
 from recap.dsl.attribute_builder import AttributeGroupBuilder
 from recap.dsl.builder_state import BuilderChanges, BuilderTransactionState
 from recap.dsl.drafts import (
+    RESOURCE_IDS_BY_NAME,
     AttributeDraft,
     AttributeGroupDraft,
     ChildStepDraft,
@@ -1187,14 +1188,16 @@ class ProcessRunBuilder:
                     draft.model_copy(
                         update={
                             "parameters": value.get("parameters", {}),
-                            "resources": {
-                                role: resource.id
-                                for role, resource in child.resources.items()
-                                if self._draft_process_run.assigned_resources[
-                                    child.template.resource_slots[role].name
-                                ].resource.id
-                                != resource.id
-                            },
+                            "resources": RESOURCE_IDS_BY_NAME.validate_python(
+                                {
+                                    role: resource.id
+                                    for role, resource in child.resources.items()
+                                    if self._draft_process_run.assigned_resources[
+                                        child.template.resource_slots[role].name
+                                    ].resource.id
+                                    != resource.id
+                                }
+                            ),
                         }
                     )
                     if str(draft.id) == name

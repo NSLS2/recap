@@ -11,19 +11,29 @@ from recap.adapter.rest import RESTAdapter
 from recap.client import RecapClient
 from recap.commands.context import build_local_command_context
 from recap.commands.models import (
+    CopyProcessRun,
     CopyResource,
+    CreateProcessRun,
     CreateResource,
     SetLifecycleStatus,
+    UpdateProcessRun,
     UpdateResource,
 )
+from recap.dsl.drafts import ChildStepDraft, ProcessRunDraft
 from recap.dsl.query import QuerySpec
 from recap.exceptions import (
     RecapAuthenticationError,
     RecapConflictError,
     RecapNotFoundError,
+    RecapValidationError,
 )
 from recap.schemas.namespace import NamespaceContext
-from recap.schemas.process import ProcessRunSchema, ProcessTemplateSchema
+from recap.schemas.process import (
+    ProcessRunCopyChanges,
+    ProcessRunCopyOptions,
+    ProcessRunSchema,
+    ProcessTemplateSchema,
+)
 from recap.schemas.resource import (
     ResourceCopyOptions,
     ResourceSchema,
@@ -42,6 +52,432 @@ def seed_command_namespace(client):
     client.create_namespace("beamline/amx")
     scoped = client.namespace("beamline/amx")
     return scoped
+
+
+def _seed_pool(scoped):
+    with scoped.build_resource_template(name="Sample", type_names=["sample"]):
+        pass
+    with scoped.build_resource_template(name="Plate", type_names=["plate"]):
+        pass
+    plate = scoped.create_resource("plate", "Plate")
+    samples = [scoped.create_resource(f"s{i}", "Sample") for i in range(1, 4)]
+    with scoped.build_process_template("Pool", "1.0") as builder:
+        builder.add_resource_slot("samples", "sample", Direction.input, multiple=True)
+        builder.add_resource_slot("plate", "plate", Direction.output)
+        builder.add_step("Mix").bind_slot("inputs", "samples").bind_slot(
+            "target", "plate"
+        ).close_step()
+    return builder.template, plate, *sorted(samples, key=lambda resource: resource.id)
+
+
+def _create_pool_run(scoped, template, plate, samples, **kwargs):
+    return scoped.connection_state.backend.writer.execute(
+        CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(
+                name="pool",
+                description="",
+                template_id=template.id,
+                assignments={"samples": samples, "plate": plate.id},
+                **kwargs,
+            ),
+        ),
+        build_local_command_context(),
+    )
+
+
+def test_child_draft_resources_remain_tuples_after_builder_changes(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_resource_template(name="Plate", type_names=["plate"]) as template:
+        template.add_child("A01", ["well"])
+    plate = scoped.create_resource("plate", "Plate")
+    with scoped.build_process_template("Transfer", "1.0") as template:
+        template.add_resource_slot("plate", "plate", Direction.input)
+        template.add_step("Move").bind_slot("source", "plate").close_step()
+    with scoped.build_process_run("transfer", "", "Transfer", "1.0") as builder:
+        builder.assign_resource("plate", plate)
+    with scoped.build_process_run(process_run_id=builder.process_run.id) as editor:
+        child = editor.process_run.steps["Move"].generate_child(name="well")
+        child.resources["source"] = plate.children["A01"]
+        editor.add_child_step(child)
+        pending = editor.changes().fields["child_steps"][0]
+        assert pending.resources == {"source": (plate.children["A01"].id,)}
+        assert pending.model_dump()["resources"] == {"source": plate.children["A01"].id}
+    assert (
+        editor.process_run.steps["Move"]["well"].resources["source"].id
+        == plate.children["A01"].id
+    )
+
+
+def test_create_run_assigns_several_resources(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, _ = _seed_pool(scoped)
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id, s1.id))
+    assert [a.resource.id for a in run.assigned_resources["samples"]] == [s1.id, s2.id]
+    assert run.assigned_resources["plate"].resource.id == plate.id
+
+
+def test_single_slot_rejects_several_resources(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, _, _ = _seed_pool(scoped)
+    other = scoped.create_resource("other", "Plate")
+    with pytest.raises(RecapValidationError, match="Slot 'plate' accepts one resource"):
+        scoped.connection_state.backend.writer.execute(
+            CreateProcessRun(
+                namespace_path=scoped.namespace_path,
+                draft=ProcessRunDraft(
+                    name="r",
+                    description="",
+                    template_id=template.id,
+                    assignments={"samples": s1.id, "plate": (plate.id, other.id)},
+                ),
+            ),
+            build_local_command_context(),
+        )
+
+
+def test_many_slot_rejects_empty_selection(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, *_ = _seed_pool(scoped)
+    with pytest.raises(
+        RecapValidationError, match="Slot 'samples' requires at least one resource"
+    ):
+        _create_pool_run(scoped, template, plate, ())
+
+
+def test_update_adds_to_a_many_slot_without_removing(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    updated = scoped.connection_state.backend.writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            assignments={"samples": (s3.id, s1.id)},
+        ),
+        build_local_command_context(),
+    )
+    assert [a.resource.id for a in updated.assigned_resources["samples"]] == [
+        s1.id,
+        s2.id,
+        s3.id,
+    ]
+
+
+def test_copied_run_carries_every_resource_of_a_many_slot(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, _ = _seed_pool(scoped)
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    copied = scoped.connection_state.backend.writer.execute(
+        CopyProcessRun(
+            source_process_run_id=run.id,
+            destination_namespace_path=scoped.namespace_path,
+        ),
+        build_local_command_context(),
+    )
+    assert [a.resource.id for a in copied.assigned_resources["samples"]] == [
+        s1.id,
+        s2.id,
+    ]
+
+
+@pytest.mark.parametrize(
+    "selected", ["subset", "outside", "several", "empty", "single_several"]
+)
+def test_child_selection_validates_bound_slot(command_client, selected):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    parent = run.steps["Mix"]
+    resources = {
+        "inputs": {
+            "subset": (s2.id,),
+            "outside": (s3.id,),
+            "several": (s2.id, s1.id),
+            "empty": (),
+            "single_several": (s1.id,),
+        }[selected]
+    }
+    if selected == "single_several":
+        resources["target"] = (plate.id, scoped.create_resource("other", "Plate").id)
+    command = UpdateProcessRun(
+        process_run_id=run.id,
+        expected_revision=run.revision,
+        child_steps=[
+            ChildStepDraft(
+                id=uuid4(),
+                parent_id=parent.id,
+                template_id=parent.template.id,
+                name="selection",
+                resources=resources,
+            )
+        ],
+    )
+    if selected in {"outside", "empty", "single_several"}:
+        message = {
+            "outside": "assigned resource or its descendant",
+            "empty": "requires at least one resource",
+            "single_several": "accepts one resource",
+        }[selected]
+        with pytest.raises(RecapValidationError, match=message):
+            scoped.connection_state.backend.writer.execute(
+                command, build_local_command_context()
+            )
+    else:
+        updated = scoped.connection_state.backend.writer.execute(
+            command, build_local_command_context()
+        )
+        child = updated.steps["Mix"]["selection"]
+        assert {r.id for r in child.resources["inputs"]} == set(resources["inputs"])
+
+
+def test_many_slot_copy_preserves_child_groups_and_applies_replacements(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    writer = scoped.connection_state.backend.writer
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    parent = run.steps["Mix"]
+    run = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            child_steps=[
+                ChildStepDraft(
+                    id=uuid4(),
+                    parent_id=parent.id,
+                    template_id=parent.template.id,
+                    name="selection",
+                    resources={"inputs": (s1.id, s2.id)},
+                )
+            ],
+        ),
+        build_local_command_context(),
+    )
+    copied = writer.execute(
+        CopyProcessRun(
+            source_process_run_id=run.id,
+            destination_namespace_path=scoped.namespace_path,
+        ),
+        build_local_command_context(),
+    )
+    assert {r.id for r in copied.steps["Mix"]["selection"].resources["inputs"]} == {
+        s1.id,
+        s2.id,
+    }
+    child = run.steps["Mix"]["selection"]
+    replaced = writer.execute(
+        CopyProcessRun(
+            source_process_run_id=run.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ProcessRunCopyOptions(
+                changes=ProcessRunCopyChanges(
+                    assignments={"samples": (s3.id,)},
+                    steps={
+                        str(child.id): {
+                            "resources": {"inputs": [str(s3.id)]},
+                            "parameters": {},
+                        }
+                    },
+                )
+            ),
+        ),
+        build_local_command_context(),
+    )
+    assert [a.resource.id for a in replaced.assigned_resources["samples"]] == [s3.id]
+    assert [r.id for r in replaced.steps["Mix"]["selection"].resources["inputs"]] == [
+        s3.id
+    ]
+
+
+def test_child_selection_replaces_group_using_legacy_role_payload(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, _ = _seed_pool(scoped)
+    descendant = scoped.create_resource("descendant", "Sample", parent=s2)
+    writer = scoped.connection_state.backend.writer
+    run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    parent = run.steps["Mix"]
+    run = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            child_steps=[
+                ChildStepDraft(
+                    id=uuid4(),
+                    parent_id=parent.id,
+                    template_id=parent.template.id,
+                    name="selection",
+                    resources={"inputs": (s1.id, s2.id)},
+                )
+            ],
+        ),
+        build_local_command_context(),
+    )
+    child = run.steps["Mix"]["selection"]
+    updated = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            steps={
+                str(child.id): {
+                    "resources": {"inputs": [str(descendant.id), str(descendant.id)]},
+                    "parameters": {},
+                }
+            },
+        ),
+        build_local_command_context(),
+    )
+    assert [r.id for r in updated.steps["Mix"]["selection"].resources["inputs"]] == [
+        descendant.id
+    ]
+    assert {a.resource.id for a in updated.assigned_resources["samples"]} == {
+        s1.id,
+        s2.id,
+    }
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "copy"])
+def test_many_slot_commands_replay_original_snapshot(command_client, operation):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    writer = scoped.connection_state.backend.writer
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    if operation == "create":
+        command = CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(
+                name="pool",
+                description="",
+                template_id=template.id,
+                assignments={"samples": (s1.id, s2.id), "plate": plate.id},
+            ),
+        )
+    else:
+        run = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+        command = (
+            UpdateProcessRun(
+                process_run_id=run.id,
+                expected_revision=run.revision,
+                assignments={"samples": (s3.id,)},
+            )
+            if operation == "update"
+            else CopyProcessRun(
+                source_process_run_id=run.id,
+                destination_namespace_path=scoped.namespace_path,
+            )
+        )
+    original = writer.execute(command, context)
+    snapshot = original.model_dump(mode="json")
+    writer.execute(
+        UpdateProcessRun(
+            process_run_id=original.id,
+            expected_revision=original.revision,
+            description="changed",
+        ),
+        build_local_command_context(),
+    )
+    replay = writer.execute(command, context)
+    assert replay.model_dump(mode="json") == snapshot
+
+
+def test_many_slot_in_place_update_finalizes_each_resource(command_client):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    writer = scoped.connection_state.backend.writer
+    run = _create_pool_run(scoped, template, plate, s1.id)
+    active = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id, expected_revision=run.revision, status="ACTIVE"
+        ),
+        build_local_command_context(),
+    )
+    updated = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=active.revision,
+            assignments={"samples": (s2.id, s3.id)},
+            in_place=True,
+        ),
+        build_local_command_context(),
+    )
+    assert {a.resource.id for a in updated.assigned_resources["samples"]} == {
+        s1.id,
+        s2.id,
+        s3.id,
+    }
+    for resource in [s2, s3]:
+        assert (
+            scoped.build_resource(resource_id=resource.id).resource.status.value
+            == "ACTIVE"
+        )
+
+
+def test_many_slot_copy_assignments_remaps_each_source_tree(command_client):
+    scoped = seed_command_namespace(command_client)
+    parent = command_client.namespace("beamline")
+    template, _, *_ = _seed_pool(parent)
+    with parent.build_process_template(process_template_id=template.id) as builder:
+        builder.finalize()
+    command_client.create_namespace("beamline/fmx")
+    source = command_client.namespace("beamline/fmx")
+    samples = [source.create_resource(f"source{i}", "Sample") for i in range(2)]
+    descendants = [
+        source.create_resource(f"child{i}", "Sample", parent=sample)
+        for i, sample in enumerate(samples)
+    ]
+    plate = scoped.create_resource("plate", "Plate")
+    source_plate = source.create_resource("source-plate", "Plate")
+    source_writer = source.connection_state.backend.writer
+    original = _create_pool_run(
+        source, template, source_plate, tuple(r.id for r in samples)
+    )
+    parent_step = original.steps["Mix"]
+    original = source_writer.execute(
+        UpdateProcessRun(
+            process_run_id=original.id,
+            expected_revision=original.revision,
+            child_steps=[
+                ChildStepDraft(
+                    id=uuid4(),
+                    parent_id=parent_step.id,
+                    template_id=parent_step.template.id,
+                    name="copied",
+                    resources={"inputs": tuple(r.id for r in descendants)},
+                )
+            ],
+        ),
+        build_local_command_context(),
+    )
+    copied = scoped.connection_state.backend.writer.execute(
+        CopyProcessRun(
+            source_process_run_id=original.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ProcessRunCopyOptions(
+                changes=ProcessRunCopyChanges(
+                    assignments={
+                        "samples": tuple(r.id for r in samples),
+                        "plate": plate.id,
+                    },
+                    copy_assignments=("samples",),
+                )
+            ),
+        ),
+        build_local_command_context(),
+    )
+    assigned = [a.resource for a in copied.assigned_resources["samples"]]
+    assert {r.copied_from_id for r in assigned} == {r.id for r in samples}
+    assert {r.namespace_id for r in assigned} == {plate.namespace_id}
+    selected = copied.steps["Mix"]["copied"].resources["inputs"]
+    assert {r.name for r in selected} == {r.name for r in descendants}
+    assert not {r.id for r in selected} & {r.id for r in descendants}
+    copied_child_ids = {
+        child.id
+        for resource in assigned
+        for child in scoped.build_resource(
+            resource_id=resource.id
+        ).resource.children.values()
+    }
+    assert {r.id for r in selected} == copied_child_ids
+    assert {r.namespace_id for r in selected} == {plate.namespace_id}
 
 
 def test_slot_multiple_flag_has_local_remote_parity(command_client):

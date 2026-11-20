@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from recap.dsl.drafts import ChildStepDraft, ProcessRunStepDraft
+from recap.dsl.drafts import ChildStepDraft, ProcessRunStepDraft, ResourceIds
 from recap.lifecycle import LifecycleStatus, ResourceFinalizeOptions
 from recap.schemas.process import ProcessRunCopyOptions
 from recap.schemas.resource import ResourceChildDraft, ResourceCopyOptions
@@ -55,7 +55,7 @@ class UpdateResourceRequest(RestModel):
 class UpdateProcessRunRequest(RestModel):
     description: str | None = None
     status: str | None = None
-    assignments: dict[str, UUID] | None = None
+    assignments: dict[str, ResourceIds] | None = None
     copy_assignments: tuple[str, ...] = ()
     steps: dict[str, ProcessRunStepDraft | dict[str, dict[str, object]]] | None = None
     in_place: bool = False

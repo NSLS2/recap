@@ -1,9 +1,18 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    TypeAdapter,
+    model_serializer,
+    model_validator,
+)
 
 from recap.schemas.attribute import AttributeTemplateValidator, TypeName
 from recap.utils.dsl import ReadOnlyMixin, read_only_view
@@ -12,6 +21,37 @@ from recap.utils.general import Direction
 
 class DraftModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _as_resource_ids(value: object) -> object:
+    """Canonicalize legacy scalar selections and ordered, distinct ID groups."""
+    if isinstance(value, UUID | str):
+        value = (value,)
+    if not isinstance(value, list | tuple):
+        return value
+    ids = []
+    seen = set()
+    for item in value:
+        item = UUID(item) if isinstance(item, str) else item
+        if isinstance(item, UUID):
+            if item in seen:
+                continue
+            seen.add(item)
+        ids.append(item)
+    return tuple(ids)
+
+
+def _dump_resource_ids(ids: tuple[UUID, ...]) -> UUID | list[UUID]:
+    """Keep singleton wire bodies and fingerprints compatible with scalar IDs."""
+    return ids[0] if len(ids) == 1 else list(ids)
+
+
+ResourceIds = Annotated[
+    tuple[UUID, ...],
+    BeforeValidator(_as_resource_ids),
+    PlainSerializer(_dump_resource_ids),
+]
+RESOURCE_IDS_BY_NAME = TypeAdapter(dict[str, ResourceIds])
 
 
 def draft_copy(model: BaseModel) -> BaseModel:
@@ -164,7 +204,7 @@ class ResourceTemplateDraft(DraftModel):
 
 class ProcessRunStepDraft(DraftModel):
     parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    resources: dict[str, UUID] = Field(default_factory=dict)
+    resources: dict[str, ResourceIds] = Field(default_factory=dict)
 
 
 class ChildStepDraft(DraftModel):
@@ -173,7 +213,7 @@ class ChildStepDraft(DraftModel):
     template_id: UUID
     name: str = Field(min_length=1)
     parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    resources: dict[str, UUID] = Field(default_factory=dict)
+    resources: dict[str, ResourceIds] = Field(default_factory=dict)
 
 
 class ProcessRunDraft(DraftModel):
@@ -181,7 +221,7 @@ class ProcessRunDraft(DraftModel):
     name: str = Field(min_length=1)
     description: str
     template_id: UUID
-    assignments: dict[str, UUID] = Field(default_factory=dict)
+    assignments: dict[str, ResourceIds] = Field(default_factory=dict)
     copy_assignments: tuple[str, ...] = ()
     steps: dict[str, ProcessRunStepDraft] = Field(default_factory=dict)
     child_steps: tuple[ChildStepDraft, ...] = ()

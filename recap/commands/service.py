@@ -9,7 +9,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from json_merge_patch import merge
-from pydantic import BaseModel, RootModel
+from pydantic import BaseModel, RootModel, field_serializer
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, object_session, sessionmaker
@@ -60,8 +60,10 @@ from recap.db.resource import (
 )
 from recap.db.step import Step, StepTemplate, StepTemplateResourceSlotBinding
 from recap.dsl.drafts import (
+    RESOURCE_IDS_BY_NAME,
     ProcessRunDraft,
     ProcessTemplateDraft,
+    ResourceIds,
     ResourceTemplateDraft,
 )
 from recap.exceptions import AuthorizationDenied
@@ -152,9 +154,20 @@ class _UpdateResourceTemplateFingerprint(BaseModel):
 class _UpdateProcessRunFingerprint(BaseModel):
     description: str | None
     status: str | None
-    assignments: dict[str, UUID] | None
+    assignments: dict[str, ResourceIds] | None
     steps: dict[str, Any] | None
     expected_revision: int
+
+    @field_serializer("steps", mode="wrap")
+    def serialize_step_resources(self, steps, handler, info):
+        data = handler(steps)
+        for name, step_data in (steps or {}).items():
+            if isinstance(step_data, dict) and "resources" in step_data:
+                resources = RESOURCE_IDS_BY_NAME.validate_python(step_data["resources"])
+                data[name]["resources"] = RESOURCE_IDS_BY_NAME.dump_python(
+                    resources, mode=info.mode
+                )
+        return data
 
 
 class _InPlaceUpdateProcessRunFingerprint(_UpdateProcessRunFingerprint):
@@ -1584,7 +1597,7 @@ class CommandService:
         expected_revision: int,
         description: str | None = None,
         status: str | None = None,
-        assignments: dict[str, UUID] | None = None,
+        assignments: dict[str, ResourceIds] | None = None,
         steps: dict[str, dict[str, dict[str, object]]] | None = None,
         in_place: bool = False,
         child_steps=(),
@@ -1622,6 +1635,7 @@ class CommandService:
                 **fingerprint_body.model_dump(),
                 copy_assignments=tuple(sorted(set(copy_assignments))),
             )
+        assignments = fingerprint_body.assignments
         fingerprint = command_fingerprint(
             method="PATCH",
             route_template="/api/v1/process-runs/{process_run_id}",
@@ -1815,8 +1829,8 @@ class CommandService:
                 )
                 if decision is not None and decision.replayed:
                     replay_assignments = {
-                        assignment.resource_slot.name: assignment.resource_id
-                        for assignment in source.assignments.rows()
+                        slot.name: tuple(row.resource_id for row in rows)
+                        for slot, rows in source.assignments.items()
                     }
                     replay_assignments.update(options.changes.assignments or {})
                     self._authorize_replay_assignments(
@@ -1846,8 +1860,8 @@ class CommandService:
                 session.add(copied)
                 session.flush()
                 assignments = {
-                    assignment.resource_slot.name: assignment.resource_id
-                    for assignment in source.assignments.rows()
+                    slot.name: tuple(row.resource_id for row in rows)
+                    for slot, rows in source.assignments.items()
                 }
                 assignments.update(changes.assignments or {})
                 unknown_copies = (
@@ -1870,21 +1884,21 @@ class CommandService:
                 def copy_refinements(source_step, target_step):
                     if source_step.parent_id is None:
                         return  # Template steps inherit the effective run assignment.
-                    for assignment in source_step.assignments.rows():
-                        slot = assignment.resource_slot
+                    for slot, selections in source_step.assignments.items():
                         run_assignment = next(iter(copied.assignments_for(slot)), None)
-                        resource_id = assignment.resource_id
+                        resource_ids = tuple(row.resource_id for row in selections)
                         original = next(iter(source.assignments_for(slot)), None)
                         if (
-                            slot.name in (changes.assignments or {})
+                            not slot.multiple
+                            and slot.name in (changes.assignments or {})
                             and slot.name not in resource_maps
                             and original is not None
-                            and resource_id == original.resource_id
+                            and resource_ids == (original.resource_id,)
                             and run_assignment is not None
                         ):
-                            resource_id = run_assignment.resource_id
+                            resource_ids = (run_assignment.resource_id,)
                         roles = {
-                            role: resource_id
+                            role: resource_ids
                             for role, bound_slot in target_step.template.resource_slots.items()
                             if bound_slot.id == slot.id
                         }
@@ -1901,11 +1915,13 @@ class CommandService:
                             else getattr(step_change, "resources", {})
                         )
                         roles.update(
-                            {
-                                role: UUID(str(value))
-                                for role, value in overrides.items()
-                                if role in roles
-                            }
+                            RESOURCE_IDS_BY_NAME.validate_python(
+                                {
+                                    role: value
+                                    for role, value in overrides.items()
+                                    if role in roles
+                                }
+                            )
                         )
                         self._apply_step_resources(
                             session, copied, target_step, roles, context, resource_maps
@@ -2059,7 +2075,7 @@ class CommandService:
             )
 
     @staticmethod
-    def _apply_step_resources(
+    def _apply_step_resources(  # noqa: C901
         session, run, step, resources, context, resource_maps=None
     ):
         """Validate role-scoped refinements and persist explicit overrides."""
@@ -2068,95 +2084,109 @@ class CommandService:
         # Maps are built only after authorizing read on the source tree and
         # write on the destination. Do not demand an additional destination
         # read grant for references remapped onto those newly created copies.
-        authorized_copies = {
-            role
-            for role, resource_id in resources.items()
-            if role in step.template.resource_slots
-            and resource_id
-            in (resource_maps or {}).get(step.template.resource_slots[role].name, {})
-        }
-        resources = {
-            role: (resource_maps or {})
-            .get(step.template.resource_slots[role].name, {})
-            .get(resource_id, resource_id)
-            if role in step.template.resource_slots
-            else resource_id
-            for role, resource_id in resources.items()
-        }
+        authorized_copies = set()
+        remapped = {}
+        for role, resource_ids in resources.items():
+            slot = step.template.resource_slots.get(role)
+            if slot is None:
+                raise CommandValidationError(f"Unknown step resource role {role!r}")
+            if not resource_ids:
+                message = f"Slot {slot.name!r} requires at least one resource"
+                raise CommandValidationError(message, public_message=message)
+            if not slot.multiple and len(resource_ids) > 1:
+                message = f"Slot {slot.name!r} accepts one resource"
+                raise CommandValidationError(message, public_message=message)
+            id_map = (resource_maps or {}).get(slot.name, {})
+            authorized_copies.update(
+                (role, id_map[rid]) for rid in resource_ids if rid in id_map
+            )
+            remapped[role] = tuple(id_map.get(rid, rid) for rid in resource_ids)
+        resources = remapped
         prepared_resources = (
             {
                 resource.id: resource
-                for resource in load_resource_ancestors(session, resources.values())
+                for resource in load_resource_ancestors(
+                    session, [rid for ids in resources.values() for rid in ids]
+                )
             }
             if resources
             else {}
         )
-        for role, resource_id in resources.items():
-            slot = step.template.resource_slots.get(role)
-            if slot is None:
-                raise CommandValidationError(f"Unknown step resource role {role!r}")
-            assignment = next(iter(run.assignments_for(slot)), None)
-            resource = prepared_resources.get(resource_id)
-            if assignment is None or resource is None:
-                raise CommandValidationError(
-                    "Child override requires an assigned run resource"
-                )
-            if context is not None and role not in authorized_copies:
-                CommandService._authorize_scope(
-                    context,
-                    resource.namespace.path,
-                    Scope.RESOURCE_READ,
-                    "update_process_run",
-                )
-            candidate = resource
-            while candidate is not None and candidate.id != assignment.resource_id:
-                candidate = candidate.parent
-            if candidate is None:
-                raise CommandValidationError(
-                    "Child resource must be the assigned resource or its descendant"
-                )
-            with session.no_autoflush:
-                existing = next(iter(step.assignments_for(slot.id)), None)
-                if existing is not None:
-                    existing.resource = resource
-                else:
-                    assigned = ResourceAssignment(
-                        process_run=run,
-                        resource_slot=slot,
-                        resource_slot_id=slot.id,
-                        step=step,
-                        step_id=step.id,
-                        resource=resource,
+        for role, resource_ids in resources.items():
+            slot = step.template.resource_slots[role]
+            assigned_ids = {row.resource_id for row in run.assignments_for(slot)}
+            selected = []
+            for resource_id in resource_ids:
+                resource = prepared_resources.get(resource_id)
+                if not assigned_ids or resource is None:
+                    raise CommandValidationError(
+                        "Child override requires an assigned run resource"
                     )
-                    session.add(assigned)
+                if context is not None and (role, resource_id) not in authorized_copies:
+                    CommandService._authorize_scope(
+                        context,
+                        resource.namespace.path,
+                        Scope.RESOURCE_READ,
+                        "update_process_run",
+                    )
+                candidate = resource
+                while candidate is not None and candidate.id not in assigned_ids:
+                    candidate = candidate.parent
+                if candidate is None:
+                    message = (
+                        "Child resource must be the assigned resource or its descendant"
+                    )
+                    raise CommandValidationError(message, public_message=message)
+                selected.append(resource)
+            with session.no_autoflush:
+                existing = {
+                    row.resource_id: row for row in step.assignments_for(slot.id)
+                }
+                rows = []
+                for resource in selected:
+                    row = existing.get(resource.id)
+                    if row is None:
+                        row = ResourceAssignment(
+                            process_run=run,
+                            resource_slot=slot,
+                            resource_slot_id=slot.id,
+                            step_id=step.id,
+                            resource=resource,
+                        )
+                        session.add(row)
+                    rows.append(row)
+                step.assignments[slot] = rows
 
     @staticmethod
     def _authorize_replay_assignments(
         session, destination_path, assignments, context, copy_assignments
     ):
         """Recheck current resource access before exposing a replay snapshot."""
-        for slot_name, resource_id in assignments.items():
-            resource = session.get(Resource, resource_id)
-            if resource is None:
-                raise CommandNotFoundError("Resource not found")
-            CommandService._authorize_scope(
-                context,
-                resource.namespace.path,
-                Scope.RESOURCE_READ,
-                "replay_process_run",
-            )
-            if slot_name in copy_assignments and not is_namespace_ancestor(
-                resource.namespace.path, destination_path
-            ):
+        for slot_name, resource_ids in assignments.items():
+            for resource_id in resource_ids:
+                resource = session.get(Resource, resource_id)
+                if resource is None:
+                    raise CommandNotFoundError("Resource not found")
                 CommandService._authorize_scope(
                     context,
-                    destination_path,
-                    Scope.RESOURCE_WRITE,
+                    resource.namespace.path,
+                    Scope.RESOURCE_READ,
                     "replay_process_run",
                 )
+                if slot_name in copy_assignments and not is_namespace_ancestor(
+                    resource.namespace.path, destination_path
+                ):
+                    CommandService._authorize_scope(
+                        context,
+                        destination_path,
+                        Scope.RESOURCE_WRITE,
+                        "replay_process_run",
+                    )
 
     @staticmethod
-    def _apply_run_assignments(session, run, assignments, context, copy_assignments=()):
+    def _apply_run_assignments(  # noqa: C901
+        session, run, assignments, context, copy_assignments=()
+    ):
         unknown = set(copy_assignments) - assignments.keys()
         if unknown:
             message = (
@@ -2165,7 +2195,7 @@ class CommandService:
             )
             raise CommandValidationError(message, public_message=message)
         resource_maps = {}
-        for slot_name, resource_id in assignments.items():
+        for slot_name, resource_ids in assignments.items():
             slot = next(
                 (
                     item
@@ -2176,49 +2206,58 @@ class CommandService:
             )
             if slot is None:
                 raise CommandValidationError(f"Resource slot {slot_name!r} not found")
-            resource = session.scalar(
-                select(Resource)
-                .where(Resource.id == resource_id)
-                .options(
-                    joinedload(Resource.template).joinedload(ResourceTemplate.types)
-                )
-            )
-            if resource is None:
-                raise CommandNotFoundError("Resource not found")
-            CommandService._authorize_scope(
-                context,
-                resource.namespace.path,
-                Scope.RESOURCE_READ,
-                "create_process_run",
-            )
-            if not is_namespace_ancestor(resource.namespace.path, run.namespace.path):
-                if slot_name not in copy_assignments:
-                    message = (
-                        f"Resource in namespace {resource.namespace.path!r} is not visible "
-                        f"from run namespace {run.namespace.path!r} for slot {slot_name!r}; "
-                        "use a resource from that namespace or an ancestor, or opt in to copying"
+            if not resource_ids:
+                message = f"Slot {slot_name!r} requires at least one resource"
+                raise CommandValidationError(message, public_message=message)
+            if not slot.multiple and len(resource_ids) > 1:
+                message = f"Slot {slot_name!r} accepts one resource"
+                raise CommandValidationError(message, public_message=message)
+            for resource_id in resource_ids:
+                resource = session.scalar(
+                    select(Resource)
+                    .where(Resource.id == resource_id)
+                    .options(
+                        joinedload(Resource.template).joinedload(ResourceTemplate.types)
                     )
-                    raise CommandValidationError(message, public_message=message)
+                )
+                if resource is None:
+                    raise CommandNotFoundError("Resource not found")
                 CommandService._authorize_scope(
-                    context, run.namespace.path, Scope.RESOURCE_WRITE, "copy_resource"
+                    context,
+                    resource.namespace.path,
+                    Scope.RESOURCE_READ,
+                    "create_process_run",
                 )
-                if resource.parent_id is not None:
-                    message = "Source resource must be a resource graph root"
-                    raise CommandValidationError(message, public_message=message)
-                if slot.resource_type_id not in {
-                    kind.id for kind in resource.template.types
-                }:
-                    message = (
-                        f"Resource does not match required type for slot {slot_name!r}"
+                if not is_namespace_ancestor(
+                    resource.namespace.path, run.namespace.path
+                ):
+                    if slot_name not in copy_assignments:
+                        message = (
+                            f"Resource in namespace {resource.namespace.path!r} is not visible "
+                            f"from run namespace {run.namespace.path!r} for slot {slot_name!r}; "
+                            "use a resource from that namespace or an ancestor, or opt in to copying"
+                        )
+                        raise CommandValidationError(message, public_message=message)
+                    CommandService._authorize_scope(
+                        context,
+                        run.namespace.path,
+                        Scope.RESOURCE_WRITE,
+                        "copy_resource",
                     )
-                    raise CommandValidationError(message, public_message=message)
-                resource, resource_maps[slot_name] = (
-                    CommandService._clone_resource_tree(
+                    if resource.parent_id is not None:
+                        message = "Source resource must be a resource graph root"
+                        raise CommandValidationError(message, public_message=message)
+                    if slot.resource_type_id not in {
+                        kind.id for kind in resource.template.types
+                    }:
+                        message = f"Resource does not match required type for slot {slot_name!r}"
+                        raise CommandValidationError(message, public_message=message)
+                    resource, id_map = CommandService._clone_resource_tree(
                         session, resource, run.namespace
                     )
-                )
-            with session.no_autoflush:
-                run.assign(slot, resource)
+                    resource_maps.setdefault(slot_name, {}).update(id_map)
+                with session.no_autoflush:
+                    run.assign(slot, resource)
         return resource_maps
 
     @staticmethod
@@ -2245,7 +2284,7 @@ class CommandService:
                 session,
                 run,
                 step,
-                {role: UUID(str(value)) for role, value in resources.items()},
+                RESOURCE_IDS_BY_NAME.validate_python(resources),
                 context,
                 resource_maps,
             )

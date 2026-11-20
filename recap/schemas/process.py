@@ -15,7 +15,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from recap.dsl.drafts import ChildStepDraft, ProcessRunStepDraft
+from recap.dsl.drafts import ChildStepDraft, ProcessRunStepDraft, ResourceIds
 from recap.schemas.common import (
     SIMPLE_FIELD,
     LoadAwareMixin,
@@ -103,7 +103,7 @@ class ProcessRunRef(NamespaceOwnedFields):
 
 class ProcessRunCopyChanges(BaseModel):
     description: str | None = None
-    assignments: dict[str, UUID] | None = None
+    assignments: dict[str, ResourceIds] | None = None
     copy_assignments: tuple[str, ...] = ()
     steps: dict[str, ProcessRunStepDraft | dict[str, dict[str, object]]] | None = None
     child_steps: tuple[ChildStepDraft, ...] = ()

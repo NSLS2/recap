@@ -13,6 +13,7 @@ from recap.dsl.drafts import (
     ProcessRunDraft,
     ProcessRunStepDraft,
     ProcessTemplateDraft,
+    ResourceIds,
     ResourceTemplateDraft,
 )
 from recap.lifecycle import LifecycleStatus, ResourceFinalizeOptions
@@ -100,7 +101,7 @@ class UpdateProcessRun(CommandModel):
     expected_revision: int
     description: str | None = None
     status: str | None = None
-    assignments: dict[str, UUID] | None = None
+    assignments: dict[str, ResourceIds] | None = None
     copy_assignments: tuple[str, ...] = ()
     steps: dict[str, ProcessRunStepDraft | dict[str, dict[str, object]]] | None = None
     in_place: bool = False
