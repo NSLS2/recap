@@ -56,6 +56,26 @@ Roles inherit run-level
 resource assignments through the template's slot bindings. An explicit role
 assignment must select the assigned resource or one of its descendants.
 
+For a role bound to a `multiple=True` slot, assign a nonempty list, even when
+selecting only one resource. A child may select a subset of the slot's resources
+or their descendants; every selected resource must belong to that bound slot.
+Single-slot roles still take one resource:
+
+```python
+with namespace.build_process_run(process_run_id=pool.id) as builder:
+    parent = builder.process_run.steps["Mix"]
+    child = parent.generate_child(name="selected samples")
+    child.resources["inputs"] = [sample_two, sample_three.children["aliquot"]]
+    builder.add_child_step(child)
+
+selected = builder.process_run.steps["Mix"]["selected samples"].resources["inputs"]
+```
+
+Without an explicit selection, a child inherits the full assignment list. The
+same scalar/list rule applies when replacing an existing child's resource roles
+through `get_model()` and `set_model()`. These refinements do not remove or
+change the run's add-only slot assignments.
+
 `run.steps` contains template-generated steps only. Each step's `children`
 dictionary contains its runtime children; `step[name]` is shorthand for
 `step.children[name]`. Child names are unique within their parent. Children

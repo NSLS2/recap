@@ -35,14 +35,19 @@ filled which slots and which parameter values were used.
 groups and slot bindings.
 
 **Slot**
-: A named placeholder in a process template for a resource, with a direction
-(input or output) and an accepted resource type. A run assigns a real resource
-to each slot. Slots are what make a workflow reusable across many resources.
+: A named placeholder in a process template with a direction (input or output)
+and an accepted resource type. A single slot accepts one resource; a many slot
+(`multiple=True`) accepts several independent resources. Run assignments are
+add-only once saved. Slots make a workflow reusable across many resources.
 
 **Role binding**
 : A local alias a step uses to refer to one of the template's slots, created
 with `bind_slot(role, slot_name)`. The role string is chosen by you and is not
 validated against any fixed vocabulary.
+Single-slot roles expose one resource; many-slot roles expose a list, including
+when the selection contains only one resource. A runtime child can refine a
+role to assigned resources or their descendants without changing the slot's
+run-level assignments.
 
 **Direction**
 : Whether a slot is consumed (`Direction.input`) or produced

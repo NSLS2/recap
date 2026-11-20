@@ -74,3 +74,16 @@ declare that as a parent-child template relationship rather than as a property.
 Child resources get their own identity and can be assigned to process runs
 independently. See
 [Nest Resource Templates](nested-resource-templates.qmd).
+
+A group resource is appropriate for a real container whose contents have a
+parent-child relationship. Do not create an artificial container just to pass
+several independent samples to a workflow. Use a process slot with
+`multiple=True` for that set of independent resources instead:
+
+```python
+builder.add_resource_slot("samples", "sample", Direction.input, multiple=True)
+```
+
+Assign each sample with `assign_resource("samples", sample)`. The run exposes a
+list of assignment schemas for this slot, and bound step roles expose a list
+of resources. See [Build Process Runs](build-process-runs.qmd).

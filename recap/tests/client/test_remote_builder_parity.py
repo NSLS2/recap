@@ -24,6 +24,7 @@ from recap.dsl.query import QuerySpec
 from recap.exceptions import (
     RecapAuthenticationError,
     RecapConflictError,
+    RecapInternalError,
     RecapNotFoundError,
     RecapValidationError,
 )
@@ -86,6 +87,274 @@ def _create_pool_run(scoped, template, plate, samples, **kwargs):
     )
 
 
+def test_many_slot_builder_has_local_remote_parity(command_client):
+    scoped = seed_command_namespace(command_client)
+    _, plate, s1, s2, s3 = _seed_pool(scoped)
+    with scoped.build_process_run("Pool 1", "", "Pool", "1.0") as run:
+        run.assign_resource("samples", s1)
+        run.assign_resource("samples", s2)
+        run.assign_resource("samples", s2)
+        run.assign_resource("plate", plate)
+        assert [
+            a.resource.id for a in run.process_run.assigned_resources["samples"]
+        ] == [
+            s1.id,
+            s2.id,
+        ]
+    saved = run.process_run
+    assert [a.resource.id for a in saved.assigned_resources["samples"]] == [
+        s1.id,
+        s2.id,
+    ]
+    assert [r.id for r in saved.steps["Mix"].resources["inputs"]] == [s1.id, s2.id]
+    assert (
+        saved.steps["Mix"].resources["inputs"][0]
+        is saved.assigned_resources["samples"][0].resource
+    )
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        run.assign_resource("samples", s3)
+        assert run.changes().fields["assignments"] == {"samples": (s1.id, s2.id, s3.id)}
+        child = run.process_run.steps["Mix"].generate_child(name="only s2")
+        child.resources["inputs"] = [s2]
+        run.add_child_step(child)
+        pending = run.changes().fields["child_steps"][0]
+        assert pending.resources == {"inputs": (s2.id,)}
+        assert pending.model_dump()["resources"] == {"inputs": s2.id}
+    saved = run.process_run
+    assert len(saved.assigned_resources["samples"]) == 3
+    child = saved.steps["Mix"]["only s2"]
+    assert [r.id for r in child.resources["inputs"]] == [s2.id]
+    assert child.resource_overrides == {"inputs": [s2.id]}
+
+
+@pytest.mark.parametrize("later_selection", ["append", "duplicate"])
+def test_many_slot_builder_retains_copy_opt_in(command_client, later_selection):
+    scoped = seed_command_namespace(command_client)
+    parent = command_client.namespace("beamline")
+    template, _, *_ = _seed_pool(parent)
+    with parent.build_process_template(process_template_id=template.id) as builder:
+        builder.finalize()
+    command_client.create_namespace("beamline/fmx")
+    foreign = command_client.namespace("beamline/fmx").create_resource(
+        "foreign", "Sample"
+    )
+    local = scoped.create_resource("local", "Sample")
+    plate = scoped.create_resource("target", "Plate")
+    with scoped.build_process_run("copied pool", "", "Pool", "1.0") as run:
+        run.assign_resource("samples", foreign, copy=True)
+        run.assign_resource(
+            "samples", local if later_selection == "append" else foreign
+        )
+        run.assign_resource("plate", plate)
+    assigned = [a.resource for a in run.process_run.assigned_resources["samples"]]
+    copied = next(
+        resource for resource in assigned if resource.copied_from_id == foreign.id
+    )
+    assert copied.id != foreign.id
+    assert copied.namespace_id == plate.namespace_id
+    assert len(assigned) == (2 if later_selection == "append" else 1)
+    if later_selection == "append":
+        assert local.id in {resource.id for resource in assigned}
+
+
+@pytest.mark.parametrize("later_selection", ["local", "foreign"])
+def test_single_slot_builder_replacement_clears_copy_opt_in(
+    command_client, later_selection
+):
+    scoped = seed_command_namespace(command_client)
+    parent = command_client.namespace("beamline")
+    _seed_pool(parent)
+    command_client.create_namespace("beamline/fmx")
+    foreign = command_client.namespace("beamline/fmx").create_resource(
+        "foreign", "Sample"
+    )
+    local = scoped.create_resource("local", "Sample")
+    with scoped.build_process_template("Single copy", "1.0") as template:
+        template.add_resource_slot("sample", "sample", Direction.input)
+    run = scoped.build_process_run("copy replacement", "", "Single copy", "1.0")
+
+    def replace_selection():
+        with run:
+            run.assign_resource("sample", foreign, copy=True)
+            run.assign_resource(
+                "sample", local if later_selection == "local" else foreign
+            )
+
+    if later_selection == "foreign":
+        with pytest.raises(RecapValidationError, match="opt in to copying"):
+            replace_selection()
+    else:
+        replace_selection()
+        assert run.process_run.assigned_resources["sample"].resource.id == local.id
+        assert (
+            run.process_run.assigned_resources["sample"].resource.copied_from_id is None
+        )
+
+
+def test_many_slot_builder_children_inherit_expanded_assignments(command_client):
+    scoped = seed_command_namespace(command_client)
+    _, plate, s1, s2, _ = _seed_pool(scoped)
+    with scoped.build_process_run("growing pool", "", "Pool", "1.0") as run:
+        run.assign_resource("samples", s1)
+        run.assign_resource("plate", plate)
+    with scoped.build_process_run(process_run_id=run.process_run.id) as run:
+        parent = run.process_run.steps["Mix"]
+        # A deliberate one-item selection must survive later assignment growth.
+        selected = parent.generate_child(name="explicit subset")
+        selected.resources["inputs"] = [s1]
+        run.add_child_step(selected)
+        run.assign_resource("samples", s2)
+        run.add_child_step(parent.generate_child(name="default selection"))
+        pending = {child.name: child for child in run.changes().fields["child_steps"]}
+        assert pending["default selection"].resources == {}
+        assert pending["explicit subset"].resources == {"inputs": (s1.id,)}
+    saved = run.process_run
+    parent = saved.steps["Mix"]
+    assert {
+        resource.id for resource in parent["default selection"].resources["inputs"]
+    } == {s1.id, s2.id}
+    assert parent["default selection"].resource_overrides == {}
+    assert [
+        resource.id for resource in parent["explicit subset"].resources["inputs"]
+    ] == [s1.id]
+    assert parent["explicit subset"].resource_overrides == {"inputs": [s1.id]}
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        run.set_model(run.get_model())
+        assert not run.changes().fields
+    assert run.process_run.revision == saved.revision
+
+
+@pytest.mark.parametrize("multiple", [False, True], ids=["single", "many"])
+def test_builder_unchanged_child_selections_are_noops(command_client, multiple):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, _ = _seed_pool(scoped)
+    saved = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        child = run.process_run.steps["Mix"].generate_child(name="selection")
+        child.resources["inputs"] = [s1]
+        run.add_child_step(child)
+    saved = run.process_run
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        assert not run.changes().fields
+        run.set_model(run.get_model())
+        assert not run.changes().fields
+        run.assign_resource("samples", s1)
+        run.assign_resource("plate", plate)
+        assert not run.changes().fields
+    assert run.process_run.id == saved.id
+    assert run.process_run.revision == saved.revision
+    assert run.process_run.modified_date == saved.modified_date
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        model = run.get_model()
+        child = model.steps["Mix"]["selection"]
+        if multiple:
+            child.resources["inputs"] = [s1, s2]
+            expected = {"inputs": [str(s1.id), str(s2.id)], "target": str(plate.id)}
+        else:
+            other_plate = scoped.create_resource("well", "Plate", parent=plate)
+            child.resources["target"] = other_plate
+            expected = {"inputs": str(s1.id), "target": str(other_plate.id)}
+        run.set_model(model)
+        assert run.changes().fields["steps"][str(child.id)]["resources"] == expected
+    assert run.process_run.steps["Mix"]["selection"].id == child.id
+    assert run.process_run.revision == saved.revision + 1
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        assert not run.changes().fields
+
+
+@pytest.mark.parametrize("edit", ["pop", "delete", "replace", "move"])
+@pytest.mark.parametrize("slot", ["samples", "plate"])
+def test_builder_set_model_rejects_assignment_removal(command_client, edit, slot):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    saved = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    run = scoped.build_process_run(process_run_id=saved.id)
+    model = run.get_model()
+    if edit == "pop":
+        if slot == "samples":
+            model.assigned_resources[slot].pop()
+        else:
+            model.assigned_resources.pop(slot)
+    elif edit == "delete":
+        del model.assigned_resources[slot]
+    elif edit == "replace":
+        assignment = (
+            model.assigned_resources[slot][0]
+            if slot == "samples"
+            else model.assigned_resources[slot]
+        )
+        replacement = s3 if slot == "samples" else scoped.create_resource("p2", "Plate")
+        changed = assignment.model_copy(update={"resource": replacement})
+        model.assigned_resources[slot] = [changed] if slot == "samples" else changed
+    else:
+        model.assigned_resources["elsewhere"] = model.assigned_resources.pop(slot)
+    with pytest.raises(
+        ValueError, match="^Removing an assigned resource is not supported$"
+    ):
+        run.set_model(model)
+    assert not run.changes().fields
+
+
+@pytest.mark.parametrize("selection", ["subset", "descendants", "outside", "empty"])
+def test_many_slot_builder_child_selection_checks_membership(command_client, selection):
+    scoped = seed_command_namespace(command_client)
+    template, plate, s1, s2, s3 = _seed_pool(scoped)
+    descendant = scoped.create_resource("descendant", "Sample", parent=s2)
+    saved = _create_pool_run(scoped, template, plate, (s1.id, s2.id))
+    chosen = {
+        "subset": [s2],
+        "descendants": [s1, descendant],
+        "outside": [s3],
+        "empty": [],
+    }[selection]
+    run = scoped.build_process_run(process_run_id=saved.id)
+
+    def add_selection():
+        with run:
+            child = run.process_run.steps["Mix"].generate_child(name="selection")
+            child.resources["inputs"] = chosen
+            run.add_child_step(child)
+
+    if selection in {"outside", "empty"}:
+        message = (
+            "assigned resource or its descendant"
+            if selection == "outside"
+            else "requires at least one resource"
+        )
+        with pytest.raises(RecapValidationError, match=message):
+            add_selection()
+    else:
+        add_selection()
+        assert {
+            r.id for r in run.process_run.steps["Mix"]["selection"].resources["inputs"]
+        } == {r.id for r in chosen}
+
+
+def test_single_slot_builder_replaces_only_unsaved_assignment(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_resource_template(name="Plate", type_names=["plate"]):
+        pass
+    p1 = scoped.create_resource("p1", "Plate")
+    p2 = scoped.create_resource("p2", "Plate")
+    with scoped.build_process_template("Single", "1.0") as template:
+        template.add_resource_slot("plate", "plate", Direction.input)
+    with scoped.build_process_run("single", "", "Single", "1.0") as run:
+        run.assign_resource("plate", p1)
+        run.assign_resource("plate", p2)
+        assert run.process_run.assigned_resources["plate"].resource.id == p2.id
+    saved = run.process_run
+    with scoped.build_process_run(process_run_id=saved.id) as run:
+        run.assign_resource("plate", p2)
+        assert not run.changes().fields
+    # Existing singleton conflicts surface locally as ValueError and remotely
+    # as an internal error; neither transport may silently replace the resource.
+    with (
+        pytest.raises((ValueError, RecapInternalError)),
+        scoped.build_process_run(process_run_id=saved.id) as run,
+    ):
+        run.assign_resource("plate", p1)
+
+
 def test_child_draft_resources_remain_tuples_after_builder_changes(command_client):
     scoped = seed_command_namespace(command_client)
     with scoped.build_resource_template(name="Plate", type_names=["plate"]) as template:
@@ -107,6 +376,18 @@ def test_child_draft_resources_remain_tuples_after_builder_changes(command_clien
         editor.process_run.steps["Move"]["well"].resources["source"].id
         == plate.children["A01"].id
     )
+    saved = editor.process_run
+    with scoped.build_process_run(process_run_id=saved.id) as editor:
+        assert not editor.changes().fields
+        editor.set_model(editor.get_model())
+        assert not editor.changes().fields
+        editor.finalize()
+    active = editor.process_run
+    with scoped.build_process_run(process_run_id=active.id) as editor:
+        editor.set_model(editor.get_model())
+        assert not editor.changes().fields
+    assert editor.process_run.id == active.id
+    assert editor.process_run.revision == active.revision
 
 
 def test_create_run_assigns_several_resources(command_client):

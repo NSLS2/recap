@@ -50,6 +50,29 @@ The resulting ProcessRun records the template, assignments, ordered steps, and
 parameter values. Use `process_run_id=` when updating a known run to avoid a
 name-based lookup.
 
+## Assign several resources to a many slot
+
+For a slot declared with `multiple=True`, call `assign_resource()` once per
+resource. Calls append distinct resources; assigning the same resource again
+does not duplicate it:
+
+```python
+with namespace.build_process_run("Pool 001", "", "Pool", "1.0") as builder:
+    builder.assign_resource("samples", sample_one)
+    builder.assign_resource("samples", sample_two)
+    builder.assign_resource("plate", output_plate)
+
+saved = builder.process_run
+samples = [assignment.resource for assignment in saved.assigned_resources["samples"]]
+inputs = saved.steps["Mix"].resources["inputs"]  # list for a many-slot role
+plate = saved.assigned_resources["plate"].resource  # scalar for a single slot
+```
+
+Assignments are add-only once saved. Reopening the builder can add resources to
+a many slot, but `set_model()` cannot remove an assigned resource or move it to
+another slot. A single slot still permits replacement of its unsaved draft
+selection; replacing a saved single-slot assignment is rejected.
+
 ## Resources must be visible from the run's namespace
 
 A slot resource must belong to the run's namespace or one of its ancestors.
@@ -82,7 +105,9 @@ uses the original instead of creating an unnecessary copy.
 
 Before save, the builder's assignment still refers to the source. Read the
 persisted resource from `builder.process_run` after save. A later plain
-`assign_resource()` call for the same slot clears its pending copy opt-in.
+`assign_resource()` call that replaces a single slot clears its pending copy
+opt-in. For a many slot, later appends or duplicate assignments retain the
+slot's pending copy opt-in because the earlier resources remain selected.
 
 When copying a process run to another namespace, carried assignments must also
 be visible there. Replace a non-visible slot explicitly with

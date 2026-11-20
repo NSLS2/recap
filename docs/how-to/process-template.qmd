@@ -46,6 +46,21 @@ builder.add_resource_slot(
 )
 ```
 
+## Accept several independent resources
+
+Slots accept one resource by default. Set `multiple=True` for a many slot:
+
+```python
+builder.add_resource_slot("samples", "sample", Direction.input, multiple=True)
+builder.add_step("Mix").bind_slot("inputs", "samples").close_step()
+```
+
+A required many slot needs at least one resource. `required=False` allows the
+slot to be omitted, but an explicitly supplied selection cannot be empty.
+Each resource must match the slot's type. Roles bound to a many slot expose a
+list of resources, even when only one resource is assigned; single-slot roles
+continue to expose one resource.
+
 ## Declare input and output directions
 
 Use `Direction.input` for resources consumed by a process and
@@ -122,6 +137,12 @@ run = (
 )
 
 input_plate = run.assigned_resources["input_plate"].resource
+```
+
+For a many slot, the value is a list of assignment schemas:
+
+```python
+samples = [assignment.resource for assignment in run.assigned_resources["samples"]]
 ```
 
 Process templates are versioned. Once a template becomes referenced, lifecycle

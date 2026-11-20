@@ -73,7 +73,7 @@ class _ProcessRunBaseline:
     """Independent editable payloads and identities, without referenced graphs."""
 
     description: str
-    assignments: dict[str, UUID]
+    assignments: dict[str, tuple[UUID, ...]]
     steps: dict[str, dict]
     children: dict[UUID, _ChildStepIdentity]
 
@@ -599,7 +599,7 @@ class ProcessRunBuilder:
         self._submitted = False
         self._save_called = False
         self._transaction = BuilderTransactionState()
-        self._draft_assignments: dict[str, UUID] = {}
+        self._draft_assignments: dict[str, tuple[UUID, ...]] = {}
         self._draft_copy_assignments: set[str] = set()
         self._draft_steps: dict[str, dict[str, dict[str, object]]] = {}
         if (
@@ -863,6 +863,12 @@ class ProcessRunBuilder:
             raise RuntimeError("ProcessRun not initialized")
         if model.id != self._process_run.id:
             raise ValueError("ID for this ProcessRun does not match the builder")
+        assignments = self._assignment_ids(model)
+        if self._baseline is not None and any(
+            not set(ids) <= set(assignments.get(name, ()))
+            for name, ids in self._baseline.assignments.items()
+        ):
+            raise ValueError("Removing an assigned resource is not supported")
         self._validate_step_structure(model)
         self._draft_process_run = draft_copy(model)
         self._bind_draft_observers()
@@ -871,7 +877,7 @@ class ProcessRunBuilder:
                 mark_attribute_groups_changed(step)
         self.name = model.name
         self.description = model.description
-        self._draft_assignments = self._assignment_ids(model)
+        self._draft_assignments = assignments
         self._draft_steps = self._model_steps_payload(model)
         self._dirty = True
         self._save_called = False
@@ -895,16 +901,13 @@ class ProcessRunBuilder:
             raise ValueError("Child must use the parent template and have no children")
         if child.name in parent.children:
             raise ValueError("Child step name already exists under parent")
-        parameters = (
-            self._model_steps_payload(
-                self._draft_process_run.model_copy(
-                    update={"steps": {child.name: child}}
-                )
-            )
-            .get(str(child.id), {})
-            .get("parameters", {})
-        )
-        inherited = {role: resource.id for role, resource in parent.resources.items()}
+        child_payload = self._model_steps_payload(
+            self._draft_process_run.model_copy(update={"steps": {child.name: child}})
+        ).get(str(child.id), {})
+        inherited = {
+            role: self._draft_assignments.get(slot.name)
+            for role, slot in parent.template.resource_slots.items()
+        }
         unknown_roles = child.resources.keys() - child.template.resource_slots.keys()
         if unknown_roles:
             raise ValueError(
@@ -916,11 +919,11 @@ class ProcessRunBuilder:
                 parent_id=parent.id,
                 template_id=parent.template.id,
                 name=child.name,
-                parameters=parameters,
+                parameters=child_payload.get("parameters", {}),
                 resources={
-                    role: resource.id
-                    for role, resource in child.resources.items()
-                    if inherited.get(role) != resource.id
+                    role: ids
+                    for role, ids in child_payload.get("resources", {}).items()
+                    if inherited.get(role) != ids
                 },
             )
         )
@@ -939,14 +942,10 @@ class ProcessRunBuilder:
     ) -> "ProcessRunBuilder":
         """Assign a visible resource, or explicitly copy a foreign root on save.
 
+        Many slots append distinct resources; single slots replace the draft value.
         ``copy=True`` copies only resources outside this namespace's ancestry.
         Source read and destination resource-write permissions are still required.
         """
-        self._draft_assignments[resource_slot_name] = resource.id
-        if copy:
-            self._draft_copy_assignments.add(resource_slot_name)
-        else:
-            self._draft_copy_assignments.discard(resource_slot_name)
         slot = next(
             (
                 slot
@@ -955,12 +954,42 @@ class ProcessRunBuilder:
             ),
             None,
         )
-        if slot is not None:
-            self._draft_process_run.assigned_resources[resource_slot_name] = (
-                ResourceAssignmentSchema(
-                    slot=read_only_view(slot), resource=read_only_view(resource)
-                )
+        ids = (
+            self._draft_assignments.get(resource_slot_name, ())
+            if slot is not None and slot.multiple
+            else ()
+        )
+        self._draft_assignments.update(
+            RESOURCE_IDS_BY_NAME.validate_python(
+                {resource_slot_name: (*ids, resource.id)}
             )
+        )
+        if copy:
+            self._draft_copy_assignments.add(resource_slot_name)
+        elif slot is None or not slot.multiple:
+            self._draft_copy_assignments.discard(resource_slot_name)
+        if slot is not None:
+            assignment = ResourceAssignmentSchema(
+                slot=read_only_view(slot), resource=read_only_view(resource)
+            )
+            if slot.multiple:
+                assignments = self._draft_process_run.assigned_resources.setdefault(
+                    resource_slot_name, []
+                )
+                if resource.id not in ids:
+                    assignments.append(assignment)
+                # New children inherit current run assignments; existing child
+                # selections stay independent, including deliberate subsets.
+                for step in self._draft_process_run.steps.values():
+                    for role, bound_slot in step.template.resource_slots.items():
+                        if bound_slot.name == resource_slot_name:
+                            step.resources[role] = [
+                                item.resource for item in assignments
+                            ]
+            else:
+                self._draft_process_run.assigned_resources[resource_slot_name] = (
+                    assignment
+                )
         self._dirty = True
         self._save_called = False
         return self
@@ -1083,6 +1112,7 @@ class ProcessRunBuilder:
 
     @staticmethod
     def _model_steps_payload(model: ProcessRunSchema, baseline=None):
+        """Build comparison state with canonical role tuples, not wire values."""
         result = {}
         all_steps = [
             step
@@ -1091,34 +1121,32 @@ class ProcessRunBuilder:
         ]
         for step in all_steps:
             groups = {}
-            if not isinstance(step.parameters, BaseModel):
-                result[str(step.id) if step.parent_id is not None else step.name] = {
-                    "parameters": groups
-                }
-                if step.parent_id is not None:
-                    result[str(step.id)]["resources"] = {
-                        role: str(resource.id)
-                        for role, resource in step.resources.items()
-                    }
-                continue
-            for group_name, group_info in type(step.parameters).model_fields.items():
-                group = getattr(step.parameters, group_name)
-                step_key = str(step.id) if step.parent_id is not None else step.name
-                group_key = group_info.alias or group_name
-                previous = (
-                    (baseline or {})
-                    .get(step_key, {})
-                    .get("parameters", {})
-                    .get(group_key)
-                )
-                groups[group_key] = attribute_group_payload(group, previous)
-            result[str(step.id) if step.parent_id is not None else step.name] = {
-                "parameters": groups
-            }
+            step_key = str(step.id) if step.parent_id is not None else step.name
+            if isinstance(step.parameters, BaseModel):
+                for group_name, group_info in type(
+                    step.parameters
+                ).model_fields.items():
+                    group = getattr(step.parameters, group_name)
+                    group_key = group_info.alias or group_name
+                    previous = (
+                        (baseline or {})
+                        .get(step_key, {})
+                        .get("parameters", {})
+                        .get(group_key)
+                    )
+                    groups[group_key] = attribute_group_payload(group, previous)
+            result[step_key] = {"parameters": groups}
             if step.parent_id is not None:
-                result[str(step.id)]["resources"] = {
-                    role: str(resource.id) for role, resource in step.resources.items()
-                }
+                result[str(step.id)]["resources"] = (
+                    RESOURCE_IDS_BY_NAME.validate_python(
+                        {
+                            role: [item.id for item in resource]
+                            if isinstance(resource, list)
+                            else resource.id
+                            for role, resource in step.resources.items()
+                        }
+                    )
+                )
         return result
 
     def get_model(self, *, update: bool = False) -> ProcessRunSchema:
@@ -1146,15 +1174,19 @@ class ProcessRunBuilder:
         return self._transaction.pending_lifecycle_for(self)
 
     @staticmethod
-    def _assignment_ids(model: ProcessRunSchema | None) -> dict[str, UUID]:
+    def _assignment_ids(model: ProcessRunSchema | None) -> dict[str, tuple[UUID, ...]]:
         if model is None:
             return {}
-        return {
-            name: assignment.resource.id
-            for name, assignment in model.assigned_resources.items()
-        }
+        return RESOURCE_IDS_BY_NAME.validate_python(
+            {
+                name: [item.resource.id for item in assignment]
+                if isinstance(assignment, list)
+                else assignment.resource.id
+                for name, assignment in model.assigned_resources.items()
+            }
+        )
 
-    def _assignment_changes(self) -> dict[str, UUID]:
+    def _assignment_changes(self) -> dict[str, tuple[UUID, ...]]:
         current = self._draft_assignments
         if self._baseline is None:
             return dict(current)
@@ -1190,12 +1222,12 @@ class ProcessRunBuilder:
                             "parameters": value.get("parameters", {}),
                             "resources": RESOURCE_IDS_BY_NAME.validate_python(
                                 {
-                                    role: resource.id
-                                    for role, resource in child.resources.items()
-                                    if self._draft_process_run.assigned_resources[
+                                    role: ids
+                                    for role, ids in value.get("resources", {}).items()
+                                    if self._draft_assignments.get(
                                         child.template.resource_slots[role].name
-                                    ].resource.id
-                                    != resource.id
+                                    )
+                                    != ids
                                 }
                             ),
                         }
@@ -1212,13 +1244,22 @@ class ProcessRunBuilder:
                 if (str(step.id) if step.parent_id is not None else step.name) == name
             ):
                 self._draft_steps[name] = value
-        if self._baseline is None:
-            return dict(self._draft_steps)
-        baseline = persisted_model
+        # Compare canonical tuples before applying legacy singleton wire shapes.
         return {
-            name: value
+            name: {
+                **value,
+                **(
+                    {
+                        "resources": RESOURCE_IDS_BY_NAME.dump_python(
+                            value["resources"], mode="json"
+                        )
+                    }
+                    if "resources" in value
+                    else {}
+                ),
+            }
             for name, value in self._draft_steps.items()
-            if baseline.get(name) != value
+            if self._baseline is None or persisted_model.get(name) != value
         }
 
     def _validate_step_structure(self, model):

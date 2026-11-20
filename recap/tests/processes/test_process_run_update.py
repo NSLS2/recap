@@ -160,7 +160,9 @@ def test_process_run_exception_retains_assignment_and_finalize_request(client):
         builder.finalize()
         raise RuntimeError("stop")
 
-    assert builder.changes().fields["assignments"]["unchanged_dataset"] == unchanged.id
+    assert builder.changes().fields["assignments"]["unchanged_dataset"] == (
+        unchanged.id,
+    )
     assert builder.changes().lifecycle.value == "ACTIVE"
 
 
@@ -202,7 +204,7 @@ def test_process_run_set_model_then_mutation_preserves_persisted_baseline(client
         builder.assign_resource("unchanged_dataset", unchanged)
 
         assert builder.changes().fields == {
-            "assignments": {"unchanged_dataset": unchanged.id},
+            "assignments": {"unchanged_dataset": (unchanged.id,)},
             "description": "edited draft",
         }
 
