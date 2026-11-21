@@ -16,6 +16,7 @@ from sqlalchemy.ext.associationproxy import association_proxy
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import (
     Mapped,
+    Session,
     mapped_collection,
     mapped_column,
     object_session,
@@ -26,6 +27,12 @@ from sqlalchemy.orm import (
 from recap.db.namespace import Namespace
 from recap.db.process import ResourceAssignment
 from recap.lifecycle import LifecycleStatus, validate_transition
+from recap.run_resource import (
+    PROCESS_RUN_RESOURCE_TEMPLATE_ID,
+    PROCESS_RUN_RESOURCE_TEMPLATE_NAME,
+    PROCESS_RUN_RESOURCE_TYPE,
+)
+from recap.utils.database import get_or_create
 from recap.utils.general import make_slug
 
 if TYPE_CHECKING:
@@ -199,9 +206,36 @@ class ResourceType(TimestampMixin, Base):
     name: Mapped[str] = mapped_column(unique=True, nullable=False)
 
 
+def ensure_process_run_resource_template(
+    session: Session, namespace: Namespace
+) -> ResourceTemplate:
+    """Ensure the globally identified system template, without moving its owner."""
+    template = session.get(ResourceTemplate, PROCESS_RUN_RESOURCE_TEMPLATE_ID)
+    if template is not None:
+        return template
+    resource_type, _ = get_or_create(
+        session, ResourceType, {"name": PROCESS_RUN_RESOURCE_TYPE}
+    )
+    template = ResourceTemplate(
+        id=PROCESS_RUN_RESOURCE_TEMPLATE_ID,
+        name=PROCESS_RUN_RESOURCE_TEMPLATE_NAME,
+        namespace=namespace,
+        version="1.0",
+        status=LifecycleStatus.ACTIVE,
+        types=[resource_type],
+    )
+    session.add(template)
+    session.flush()
+    return template
+
+
 class Resource(RevisionedLifecycleMixin, TimestampMixin, Base):
     __tablename__ = "resource"
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    process_run_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("process_run.id", name="fk_resource_process_run_id"),
+        nullable=True,
+    )
     namespace_id: Mapped[UUID] = mapped_column(
         ForeignKey("namespace.id"), nullable=False
     )
@@ -307,6 +341,7 @@ class Resource(RevisionedLifecycleMixin, TimestampMixin, Base):
             child._initialize_from_resource_template(child_ct, visited, max_depth - 1)
 
     __table_args__ = (
+        UniqueConstraint("process_run_id", name="uq_resource_process_run_id"),
         UniqueConstraint(
             "parent_id",
             "name",

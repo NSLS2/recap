@@ -10,6 +10,7 @@ from recap.schemas.resource import ResourceSlotSchema
 from recap.utils.migrations import apply_migrations, downgrade_migrations
 
 OLD_REVISION = "a12f9d4b7e30"
+SLOT_REVISION = "d6b8a3c1f920"
 
 
 @pytest.fixture
@@ -159,7 +160,7 @@ def _schema_snapshot(engine):
 def test_existing_slots_migrate_as_single(slot_database):
     url, engine, ids = slot_database
     before = _snapshot(engine)
-    apply_migrations(url)
+    apply_migrations(url, revision=SLOT_REVISION)
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT multiple FROM resource_slot")) == 0
     assert _constraints(engine) == {
@@ -186,7 +187,7 @@ def test_existing_slots_migrate_as_single(slot_database):
         "uq_run_slot_step": ["process_run_id", "resource_slot_id", "step_id"]
     }
     assert _snapshot(engine) == before
-    apply_migrations(url)
+    apply_migrations(url, revision=SLOT_REVISION)
     assert _snapshot(engine) == after
 
 
@@ -196,7 +197,7 @@ def test_downgrade_refuses_multiple_assignments_without_changes(
     slot_database, scope, multiple
 ):
     url, engine, ids = slot_database
-    apply_migrations(url)
+    apply_migrations(url, revision=SLOT_REVISION)
     step_id = None if scope == "run" else ids[scope]
     with engine.begin() as connection:
         connection.execute(
@@ -265,7 +266,7 @@ def test_upgrade_preserves_legacy_null_step_duplicates(slot_database):
     with engine.begin() as connection:
         _insert_assignment(connection, ids, None, ids["resource0"])
     before = _snapshot(engine)["resource_assignment"]
-    apply_migrations(url)
+    apply_migrations(url, revision=SLOT_REVISION)
     assert _snapshot(engine)["resource_assignment"] == before
     with pytest.raises(ValueError, match="Cannot downgrade.*multiple.*assignments"):
         downgrade_migrations(url, OLD_REVISION)

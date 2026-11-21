@@ -479,6 +479,7 @@ class ResourceSchema(LoadAwareMixin, NamespaceOwnedFields):
 
     name: Annotated[str, SIMPLE_FIELD]
     copied_from_id: Annotated[UUID | None, SIMPLE_FIELD] = None
+    process_run_id: Annotated[UUID | None, SIMPLE_FIELD] = None
     template: ResourceTemplateSchema | None = None
     parent: "ResourceSchema | None" = Field(default=None, exclude=True)
     children: dict[str, Self] = Field(default_factory=dict)
@@ -506,6 +507,7 @@ class ResourceSchema(LoadAwareMixin, NamespaceOwnedFields):
             "revision": value.revision,
             "name": value.name,
             "copied_from_id": value.copied_from_id,
+            "process_run_id": value.process_run_id,
             "template": value.template,
         }
 

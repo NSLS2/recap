@@ -14,6 +14,100 @@ from recap.db.step import StepTemplate, StepTemplateResourceSlotBinding
 from recap.utils.general import make_slug
 
 
+@pytest.mark.parametrize("existing_type", [False, True])
+def test_process_run_resource_template_is_created_once(tmp_path, existing_type):
+    from uuid import UUID
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from recap.db.base import Base
+    from recap.db.resource import ensure_process_run_resource_template
+    from recap.lifecycle import LifecycleStatus
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'helper.db'}")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine, autoflush=False) as session:
+            first_ns = Namespace(path="first", metadata_json={})
+            second_ns = Namespace(path="second", metadata_json={})
+            session.add_all([first_ns, second_ns])
+            if existing_type:
+                resource_type = ResourceType(name="process_run")
+                session.add(resource_type)
+                session.flush()
+            first = ensure_process_run_resource_template(session, first_ns)
+            assert first.id == UUID("00000000-0000-0000-0000-000000000002")
+            assert first.name == "__process_run__"
+            assert first.status is LifecycleStatus.ACTIVE
+            assert first.version == "1.0"
+            assert first.revision == 1
+            assert [t.name for t in first.types] == ["process_run"]
+            if existing_type:
+                assert first.types == [resource_type]
+            assert ensure_process_run_resource_template(session, second_ns) is first
+            session.flush()
+            assert first.namespace_id == first_ns.id
+            assert ensure_process_run_resource_template(session, second_ns) is first
+            session.commit()
+            ident = first.namespace_id
+        with Session(engine) as session:
+            second_ns = session.scalars(
+                select(Namespace).where(Namespace.path == "second")
+            ).one()
+            template = ensure_process_run_resource_template(session, second_ns)
+            assert template.namespace_id == ident
+            assert (
+                len(
+                    session.scalars(
+                        select(ResourceTemplate).where(
+                            ResourceTemplate.name == "__process_run__"
+                        )
+                    ).all()
+                )
+                == 1
+            )
+            assert session.scalars(select(Resource)).all() == []
+            assert session.scalars(select(ResourceSlot)).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_resource_process_run_link_schema_and_constraints(db_session, namespace):
+    from uuid import uuid4
+
+    from recap.schemas.resource import ResourceSchema
+
+    process = ProcessTemplate(namespace=namespace, name="linked", version="1.0")
+    run = ProcessRun(
+        namespace=namespace, name="linked", description="", template=process
+    )
+    db_session.add(run)
+    db_session.flush()
+    linked = Resource(namespace=namespace, name="linked", process_run_id=run.id)
+    ordinary = Resource(namespace=namespace, name="ordinary")
+    db_session.add_all([linked, ordinary])
+    db_session.flush()
+    assert ResourceSchema.model_validate(ordinary).process_run_id is None
+    schema = ResourceSchema.model_validate(linked)
+    assert schema.process_run_id == run.id
+    assert schema.model_dump(mode="json")["process_run_id"] == str(run.id)
+    assert (
+        ResourceSchema.model_validate_json(schema.model_dump_json()).process_run_id
+        == run.id
+    )
+    draft = ResourceSchema.model_validate(ordinary).model_dump()
+    draft.pop("process_run_id")
+    assert ResourceSchema(**draft).process_run_id is None
+    assert ResourceSchema(**draft, process_run_id=uuid4()).process_run_id is not None
+    db_session.add(
+        Resource(namespace=namespace, name="duplicate", process_run_id=run.id)
+    )
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
 @pytest.fixture
 def namespace(db_session):
     namespace = Namespace(path="db-models", metadata_json={})
