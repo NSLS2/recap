@@ -15,6 +15,8 @@ from .exceptions import (
     RecapRequestError,
     RecapServiceUnavailableError,
     RecapValidationError,
+    TemplateFileError,
+    TemplateMismatchError,
     error_from_code,
 )
 
@@ -84,8 +86,18 @@ from .schemas.step import (
     StepTemplateRef,
     StepTemplateSchema,
 )
+from .template_files import (
+    GeneratorRegistry,
+    TemplateLoadResult,
+    default_generator_registry,
+)
 
 __all__ = [
+    "GeneratorRegistry",
+    "TemplateLoadResult",
+    "TemplateFileError",
+    "TemplateMismatchError",
+    "default_generator_registry",
     "__version__",
     "Direction",
     "RecapAuthenticationError",

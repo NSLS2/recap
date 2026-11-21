@@ -26,6 +26,11 @@ from recap.lifecycle import LifecycleStatus
 from recap.schemas.namespace import NamespaceContext
 from recap.schemas.process import ProcessRunCopyOptions, ProcessRunSchema
 from recap.schemas.resource import ResourceCopyOptions, ResourceRef, ResourceSchema
+from recap.template_files.generators import (
+    GeneratorRegistry,
+    default_generator_registry,
+)
+from recap.template_files.loader import TemplateLoadResult
 from recap.utils.migrations import apply_migrations
 
 
@@ -303,6 +308,54 @@ class RecapClient:
             database_path=target_path,
         )
         return client
+
+    def load_templates(
+        self,
+        source: str | Path | Mapping[str, Any],
+        *,
+        overwrite: bool = False,
+        finalize: bool = True,
+        generators: GeneratorRegistry | None = None,
+    ) -> TemplateLoadResult:
+        """Load resource and process templates from a YAML/JSON file or mapping.
+
+        Definitions belong to this client's existing namespace. Versions must
+        be explicit strings. An identical stored definition is reused without
+        a write. A changed definition raises TemplateMismatchError unless
+        overwrite=True and the stored template is still mutable.
+
+        Args:
+            source: A .yaml, .yml or .json path, or a parsed mapping.
+            overwrite: Replace differing mutable templates without warnings.
+                Active and archived templates cannot be overwritten.
+            finalize: Finalize newly created, updated or unchanged mutable
+                templates. Defaults to True; False never unfinalizes a template.
+            generators: An explicit registry of trusted child functions.
+                Defaults to default_generator_registry, which includes grid.
+
+        Returns:
+            TemplateLoadResult describing each created, updated or unchanged
+            definition in resource-then-process order.
+
+        Raises:
+            TemplateFileError: Invalid file contents or generator output.
+            TemplateMismatchError: Conflicting stored definitions.
+
+        All file validation and mismatch checks precede writes. Commands are
+        individually transactional; runtime errors may leave earlier writes
+        committed. Reload a corrected file to reuse those definitions.
+        """
+        from recap.template_files.loader import load_templates
+
+        return load_templates(
+            source,
+            backend=self.connection_state.backend,
+            namespace_context=self.namespace_context,
+            command_context=self._command_context,
+            overwrite=overwrite,
+            finalize=finalize,
+            generators=default_generator_registry if generators is None else generators,
+        )
 
     @overload
     def build_process_template(

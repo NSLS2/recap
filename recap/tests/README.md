@@ -13,6 +13,7 @@ by their `test_rest_*` names rather than a separate transport-layer suite.
 - `lifecycle/`: lifecycle transitions, mutable editing, revisions, audit and idempotency.
 - `perf/`: every performance-marked case, including cases split from mixed files.
 - `helpers/`: shared fixtures, fake adapters, transport factories and SQL profiling.
+- `template_files/`: declarative template parsing, generators and local/remote loading parity.
 
 Root `conftest.py` retains fixture reachability, isolated premigrated database
 copies and `count_statements`/`statement_counter`. Mixed-file performance cases
