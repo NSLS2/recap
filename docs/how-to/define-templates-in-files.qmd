@@ -1,0 +1,227 @@
+---
+title: Define Templates in Files
+description: Load reusable resource and process templates from YAML or JSON, including generated children.
+---
+
+# Define Templates in Files
+
+Use a file to describe reusable resource and process templates without writing
+builder calls. Files do not create namespaces, resources, or process runs.
+The same loader works with local SQLite and remote REST clients.
+
+## Write a template file
+
+Save this as `templates.yaml`:
+
+```yaml
+definitions:
+  sample: &sample
+    - {name: description, type: str}
+    - {name: concentration, type: float, unit: mg/mL}
+resource_templates:
+  - name: Plate
+    version: "0.0.1"
+    type_names: [container, plate]
+    property_groups:
+      dimensions:
+        - {name: rows, type: int, default: 8}
+        - {name: columns, type: int, default: 12}
+    children:
+      - generate: grid
+        args:
+          rows: 8
+          columns: 12
+          child:
+            type_names: [container, well]
+            property_groups:
+              location: [{name: coordinate, type: str, default: "{name}"}]
+              sample: [*sample, {name: buffer, type: str}]
+  - name: Sample
+    version: "0.0.1"
+    type_names: [sample]
+    property_groups: {sample: *sample}
+process_templates:
+  - name: Transfer
+    version: "0.0.1"
+    resource_slots:
+      - {name: source, resource_type: sample, direction: input}
+      - {name: plate, resource_type: plate, direction: output, required: false}
+    steps:
+      - name: Dispense
+        parameter_groups:
+          transfer: [{name: volume, type: float, unit: uL, default: 1}]
+        role_bindings: {from: source, to: plate}
+```
+
+Each top-level template requires a name and an explicit string version.
+Quote versions: YAML reads an unquoted `1.10` as the number `1.1`, which the
+loader rejects. Versions such as `"0.0.1"`, `"1.10"`, and `"trial-A"` are
+valid strings; the loader does not order them.
+
+Resource entries use `type_names`, optional `labels`, `property_groups`, and
+`children`. Child entries have the same shape, but their version defaults to
+`"1.0"`, matching the Python child builder.
+
+Process entries use optional `labels`, `resource_slots`, and ordered `steps`.
+Slots support `required`, `multiple`, and `create_resource_type` in addition to
+name, resource type, and direction. Steps declare `parameter_groups` and
+`role_bindings` from role names to slot names. Unknown fields and duplicate
+names are rejected.
+
+Attribute declarations use the same `name`, `type`, `unit`, `default`, and
+`metadata` fields as the Python builders. Missing defaults remain null. Use an
+explicit timestamp for datetime defaults; `now` and empty strings are rejected
+because they would change on every reload.
+Datetime defaults currently require whole seconds without timezone offsets,
+matching the existing storage reader. Subsecond or timezone-aware defaults are
+rejected before writing. Numeric defaults must be finite: NaN and infinity are
+not accepted. Resource type tags must not contain duplicates, including in
+child definitions.
+
+## Load into an existing namespace
+
+```python
+from recap import RecapClient
+
+with RecapClient.from_sqlite("experiment.db") as client:
+    client.create_namespace("beamline")
+    namespace = client.namespace("beamline")
+    result = namespace.load_templates("templates.yaml")
+    for template in result.templates:
+        print(template.name, template.version, template.action)
+```
+
+For a remote client, use the same namespace-scoped `load_templates` method.
+Connection configuration and credentials stay outside the template file.
+You can also pass a parsed dictionary rather than a path.
+
+Resource templates are loaded before process templates so their resource types
+are available to slots. Each result entry has `kind`, `name`, `version`, and
+an action of `created`, `updated`, or `unchanged`.
+
+## Reload, overwrite, and finalize
+
+The loader compares only top-level templates in the current namespace with the
+same name and version. Ancestor templates and nested child names are not treated
+as matching top-level definitions.
+
+- A new name/version creates a template.
+- An identical stored definition is reused without rewriting it.
+- A different definition raises `TemplateMismatchError`. Prefer a new version
+  when changing a definition that is already used.
+- `overwrite=True` replaces a different **mutable** definition without warnings.
+  It cannot bypass locks on active or archived templates.
+
+Templates are finalized by default. To keep them editable during development:
+
+```python
+namespace.load_templates("templates.yaml", finalize=False)
+# After editing the file, replace the still-mutable definition and finalize it.
+namespace.load_templates("templates.yaml", overwrite=True)
+```
+
+`finalize=False` never unfinalizes an existing template. An unchanged mutable
+template is finalized when loaded again with the default `finalize=True`.
+An identical archived template remains archived.
+
+Comparison ignores database IDs and ordering of resource types, labels,
+children, slots, groups, and attributes. Defaults are compared in their declared
+types. Process-step ordering remains meaningful.
+
+File validation, child expansion, and mismatch checks precede all writes.
+Writes are individually transactional, **not** one whole-file transaction.
+A runtime error may leave earlier templates committed. Correct the file and
+reload it; identical definitions are reused.
+
+## Share attribute groups with YAML anchors
+
+`&sample` names the sample declaration list; `*sample` is an alias to that list.
+These are YAML features, not Recap expressions. The optional `definitions`
+mapping is ignored by Recap and provides a convenient home for anchors.
+
+To extend an aliased attribute list, write:
+
+```yaml
+sample: [*sample, {name: buffer, type: str}]
+```
+
+The loader flattens one level of attribute lists. It does not flatten arbitrary
+parts of the document or support includes across files.
+
+## Generate plate children
+
+The built-in `grid` generator produces row-major names such as `A01`, `A02`,
+through `H12` for eight rows and twelve columns. Row letters continue with
+`AA`, `AB`, and so on after `Z`.
+
+Its `child` argument supplies the shared child definition. Inside that argument,
+`{row}`, `{column}`, and `{name}` interpolate each child's grid values. A naming
+pattern such as `name: "{row}-{column:02d}"` changes the generated names.
+Only simple placeholders and Python format specifications are supported.
+Double literal braces as `{{` and `}}` inside interpolated strings.
+
+Interpolation belongs to `grid`, not to the general file format: ordinary
+definitions outside its arguments retain literal braces. A `children` list can
+mix hand-written definitions and several generator entries. Sibling names must
+be unique after expansion.
+
+## Register a custom generator
+
+Generators return complete child definitions and can produce heterogeneous
+children. Register trusted functions explicitly before loading:
+
+```python
+from recap import GeneratorRegistry
+
+def rack(positions):
+    return [
+        {
+            "name": f"T{i:02d}",
+            "type_names": ["blank" if i == 1 else "sample"],
+            "property_groups": {
+                "sample": [{"name": "description", "type": "str"}]
+            } if i != 1 else {},
+        }
+        for i in range(1, positions + 1)
+    ]
+
+generators = GeneratorRegistry()  # grid is already registered
+generators.register("rack", rack)
+namespace.load_templates("rack.yaml", generators=generators)
+```
+
+In a resource template's `children`, call it by its registered name:
+
+```yaml
+children:
+  - generate: rack
+    args: {positions: 6}
+```
+
+Arguments are passed as keyword arguments. A generator returns an iterable of
+complete child mappings, including nested children if needed. Returned children
+cannot contain further `generate` entries; compose functions directly in Python.
+Generated children undergo the same validation as hand-written ones.
+
+Functions execute **on the client**; files cannot import arbitrary code by path.
+Registration is an allowlist, not a sandbox for registered Python functions.
+Keep functions deterministic and free of external side effects. The expanded
+definition, not the generator name or arguments, is stored and compared.
+Changed generator output under the same template version causes a mismatch.
+
+For shared application configuration you may register functions with the exported
+`default_generator_registry`. A separate registry is preferable for isolated
+applications and tests. Registering an existing name, including `grid`, fails.
+
+## JSON and errors
+
+JSON uses the same structure and generator entries. Files with `.json`, `.yaml`,
+or `.yml` extensions are accepted. JSON has no anchors: repeat shared declarations
+or construct the dictionary programmatically. TOML and Jinja rendering are not
+included.
+
+`TemplateFileError` reports invalid files, unknown fields, duplicate keys,
+invalid defaults, or failed generators. `TemplateMismatchError.mismatches`
+contains each conflicting template's kind, name, version, reason (`changed` or
+`locked`), and the differing top-level fields. Existing authentication,
+permission, conflict, and connection errors retain their usual client behavior.

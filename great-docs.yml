@@ -83,6 +83,7 @@ sections:
           - resource-template.qmd
           - process-template.qmd
           - nested-resource-templates.qmd
+          - define-templates-in-files.qmd
           - update-and-retire-templates.qmd
           - model-common-resource-shapes.qmd
       - section: Create and Edit Instances
