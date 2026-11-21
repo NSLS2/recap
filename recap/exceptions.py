@@ -1,3 +1,11 @@
+from dataclasses import dataclass
+from typing import Literal
+
+
+class TemplateFileError(ValueError):
+    """A template file or generator result cannot be parsed or validated."""
+
+
 class DuplicateResourceError(Exception):
     def __init__(
         self,
@@ -34,6 +42,36 @@ class ExistingProcessRunWarning(ExistingEntityWarning):
 
 class ExistingEntityError(Exception):
     """Base error for builders configured with on_existing='raise'."""
+
+
+@dataclass(frozen=True)
+class TemplateMismatch:
+    """One conflicting stored definition, without its potentially sensitive data."""
+
+    kind: Literal["resource_template", "process_template"]
+    name: str
+    version: str
+    reason: Literal["changed", "locked"]
+    fields: tuple[str, ...]
+
+
+class TemplateMismatchError(ExistingEntityError):
+    """All definition mismatches discovered before template loading writes."""
+
+    def __init__(self, mismatches: tuple[TemplateMismatch, ...]):
+        self.mismatches = tuple(mismatches)
+        lines = []
+        for mismatch in self.mismatches:
+            advice = (
+                "bump the version"
+                if mismatch.reason == "locked"
+                else "bump the version or pass overwrite=True"
+            )
+            lines.append(
+                f"{mismatch.kind} {mismatch.name!r} version {mismatch.version!r}: "
+                f"{mismatch.reason} ({', '.join(mismatch.fields)}); {advice}"
+            )
+        super().__init__("\n".join(lines))
 
 
 class ExistingResourceTemplateError(ExistingEntityError):

@@ -8,28 +8,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from recap.authentication.models import ProviderIdentity
 from recap.authorization.scopes import Scope
 from recap.utils.namespace import canonicalize_namespace_path
-
-
-class _UniqueKeyLoader(yaml.SafeLoader):
-    pass
-
-
-def _construct_unique_mapping(
-    loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"Duplicate YAML key: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueKeyLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
-)
+from recap.utils.yaml_loader import UniqueKeyLoader
 
 
 class _SourceModel(BaseModel):
@@ -162,5 +141,5 @@ class AuthorizationSourceConfig(_SourceModel):
 
 def load_authorization_source(path: str | Path) -> AuthorizationSourceConfig:
     with Path(path).open(encoding="utf-8") as stream:
-        source = yaml.load(stream, Loader=_UniqueKeyLoader)
+        source = yaml.load(stream, Loader=UniqueKeyLoader)
     return AuthorizationSourceConfig.model_validate(source)
