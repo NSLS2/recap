@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -20,8 +21,22 @@ from recap.dsl.drafts import AttributeDraft, AttributeGroupDraft, ResourceSlotDr
 from recap.exceptions import TemplateFileError
 from recap.schemas.attribute import AttributeTemplateValidator
 from recap.template_files.reader import read_template_file
+from recap.utils.general import from_json_value
 
 Name = Annotated[StrictStr, Field(min_length=1)]
+
+
+def _require_finite_default(value):
+    if isinstance(value, float) and not isfinite(value):
+        raise ValueError(
+            "Numeric defaults must be finite; NaN and infinity are not supported"
+        )
+    if isinstance(value, list | tuple):
+        for item in value:
+            _require_finite_default(item)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            _require_finite_default(item)
 
 
 def _file_attribute(value):
@@ -36,6 +51,17 @@ def _file_attribute(value):
                 "datetime defaults must be explicit timestamps, not 'now' or empty strings"
             )
         validated = AttributeTemplateValidator.model_validate(value)
+        if validated.type == "datetime" and validated.default is not None:
+            # Storage currently renders datetime defaults using str(datetime).
+            # Reject values the existing read converter cannot round-trip,
+            # before a command can persist and lock an unreadable template.
+            try:
+                from_json_value("datetime", str(validated.default))
+            except ValueError as error:
+                raise ValueError(
+                    "datetime defaults currently require whole seconds without timezone offsets"
+                ) from error
+        _require_finite_default(validated.default)
         return validated.model_dump()
     return value
 
@@ -82,6 +108,13 @@ class ChildEntry(GroupedEntry):
     labels: tuple[Name, ...] = ()
     property_groups: Groups = Field(default_factory=dict)
     children: tuple[ChildEntry | GenerateEntry, ...] = ()
+
+    @field_validator("type_names")
+    @classmethod
+    def validate_unique_type_names(cls, names):
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate resource type names are not allowed")
+        return names
 
     @field_validator("version", mode="before")
     @classmethod
