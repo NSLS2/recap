@@ -69,6 +69,7 @@ from recap.dsl.drafts import (
 )
 from recap.exceptions import AuthorizationDenied
 from recap.lifecycle import LifecycleStatus, validate_transition
+from recap.run_resource import INPUT_RUNS_SLOT, PROCESS_RUN_RESOURCE_TYPE, THIS_RUN_SLOT
 from recap.schemas.attribute import AttributeTemplateValidator
 from recap.schemas.namespace import NamespaceSchema
 from recap.schemas.process import (
@@ -83,6 +84,8 @@ from recap.schemas.resource import (
 )
 from recap.server.audit import AuditOutcome, AuditRecord
 from recap.server.errors import ErrorCode
+from recap.utils.database import get_or_create
+from recap.utils.general import Direction
 from recap.utils.namespace import (
     canonicalize_namespace_path,
     is_namespace_ancestor,
@@ -2444,6 +2447,23 @@ class CommandService:
             )
             template.resource_slots.append(slot)
             slots[slot_draft.name] = slot
+
+        run_type, _ = get_or_create(
+            session, ResourceType, {"name": PROCESS_RUN_RESOURCE_TYPE}
+        )
+        for name, direction, multiple in (
+            (INPUT_RUNS_SLOT, Direction.input, True),
+            (THIS_RUN_SLOT, Direction.output, False),
+        ):
+            slot = ResourceSlot(
+                name=name,
+                resource_type=run_type,
+                direction=direction,
+                required=False,
+                multiple=multiple,
+            )
+            template.resource_slots.append(slot)
+            slots[name] = slot
 
         for step_draft in draft.steps:
             step = StepTemplate(name=step_draft.name)

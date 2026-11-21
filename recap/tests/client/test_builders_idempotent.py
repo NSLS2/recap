@@ -402,9 +402,9 @@ def test_process_template_silent_reuse_same_steps_idempotent(client):
     assert refreshed is not None
     step_names = list(refreshed.step_templates.keys())
     assert step_names == ["Collect"]
-    # Verify only one slot exists
+    # Verify the user slot and both built-in slots exist exactly once.
     slot_names = [s.name for s in refreshed.resource_slots]
-    assert slot_names == ["sample"]
+    assert sorted(slot_names) == ["input_runs", "sample", "this_run"]
 
 
 def test_process_template_silent_reuse_adds_new_step(client):

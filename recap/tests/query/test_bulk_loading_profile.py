@@ -16,10 +16,10 @@ from recap.client.materialization import BatchMaterializer
 from recap.commands.context import build_local_command_context
 from recap.commands.models import CreateResource
 from recap.commands.service import CommandService
-from recap.db.process import ProcessRun
-from recap.db.resource import Resource, ResourceTemplate
+from recap.db.process import ProcessRun, ProcessTemplate, ResourceSlot
+from recap.db.resource import Resource, ResourceTemplate, ResourceType
 from recap.dsl.query import Field, QuerySpec
-from recap.schemas.process import ProcessRunSchema
+from recap.schemas.process import ProcessRunSchema, ProcessTemplateSchema
 from recap.schemas.resource import ResourceSchema, ResourceTemplateSchema
 from recap.tests.conftest import count_statements
 from recap.tests.helpers.loading import read_graph
@@ -27,6 +27,7 @@ from recap.tests.helpers.sql_profile import (
     capture_sql,
     profile_read,
 )
+from recap.utils.general import Direction
 
 
 def test_fixture_has_distinct_templates_and_committed_values(loaded_plate):
@@ -43,6 +44,76 @@ def test_fixture_has_distinct_templates_and_committed_values(loaded_plate):
             assert well.properties["Measurements"]._values["Mass"].unit == "mg"
             assert well.properties["Measurements"].values["Readings"] == [1, 1, 2]
             assert well.properties["Identity"].values["Note"] is None
+
+
+@pytest.mark.parametrize("slot_count", [2, 40], ids=["built-ins", "many-unbound"])
+@pytest.mark.parametrize("root,select_count", [("template", 2), ("run", 7)])
+def test_unbound_template_slots_preload_types_with_slot_rows(
+    db_session, slot_count, root, select_count
+):
+    from recap.tests.helpers.entity_fixtures import _seed_process_template
+
+    template, _ = _seed_process_template(db_session)
+    run_type = ResourceType(name=f"unbound-run-{uuid4().hex}")
+    template.resource_slots.extend(
+        ResourceSlot(
+            name=name,
+            resource_type=run_type,
+            direction=Direction.input,
+            required=False,
+        )
+        for name in [
+            "input_runs",
+            "this_run",
+            *[f"extra-{i}" for i in range(slot_count - 2)],
+        ]
+    )
+    db_session.flush()
+    if root == "run":
+        row = ProcessRun(
+            name="unbound",
+            description="",
+            template=template,
+            namespace=template.namespace,
+        )
+        db_session.add(row)
+        db_session.flush()
+        schema, model_type, requested = ProcessRunSchema, ProcessRun, {"template"}
+    else:
+        row = template
+        schema, model_type, requested = (
+            ProcessTemplateSchema,
+            ProcessTemplate,
+            {"resource_slots"},
+        )
+    object_id, type_id = row.id, run_type.id
+    db_session.commit()
+    engine = db_session.get_bind().engine
+    with Session(db_session.get_bind()) as session:
+        row = session.get(model_type, object_id)
+        with capture_sql(engine) as profile:
+            batch = prepare_batch_graph(session, [row], schema, requested)
+            template = row.template if root == "run" else row
+            assert len(template.resource_slots) == slot_count
+            assert all(
+                slot.resource_type.id == type_id for slot in template.resource_slots
+            )
+        # Types join the collection query, including when reached through a run.
+        assert profile.sql_by_kind["select"] == select_count, profile.report()
+        assert not any(
+            "_prepare_resource_slot" in caller for caller in profile.callers
+        ), profile.report()
+        assert profile.sql_by_phase["collection"] == 0
+        assert not profile.lazy_relationships
+        with count_statements(engine) as count:
+            model = BatchMaterializer(IdentityMap()).materialize(schema, batch)[0]
+            model = model.template if root == "run" else model
+        assert count["n"] == 0
+        assert len(model.resource_slots) == slot_count
+        assert all(
+            slot.resource_type is model.resource_slots[0].resource_type
+            for slot in model.resource_slots
+        )
 
 
 def test_statement_attribution_matches_existing_counter(loaded_plate):

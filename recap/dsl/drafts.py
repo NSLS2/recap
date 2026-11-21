@@ -15,6 +15,7 @@ from pydantic import (
     model_validator,
 )
 
+from recap.run_resource import BUILTIN_SLOT_NAMES
 from recap.schemas.attribute import AttributeTemplateValidator, TypeName
 from recap.utils.dsl import ReadOnlyMixin, read_only_view
 from recap.utils.general import Direction
@@ -179,9 +180,12 @@ class ProcessTemplateDraft(DraftModel):
 
     @model_validator(mode="after")
     def validate_nested_names_and_references(self):
+        for slot in self.resource_slots:
+            if slot.name in BUILTIN_SLOT_NAMES:
+                raise ValueError(f"Resource slot name {slot.name!r} is reserved")
         _require_unique(self.resource_slots, "resource slot")
         _require_unique(self.steps, "step")
-        slot_names = {slot.name for slot in self.resource_slots}
+        slot_names = {slot.name for slot in self.resource_slots} | BUILTIN_SLOT_NAMES
         for step in self.steps:
             for role, slot_name in step.role_bindings.items():
                 if slot_name not in slot_names:
@@ -257,18 +261,19 @@ def attribute_group_drafts(
 
 def resource_slot_drafts(
     slots: Iterable[ResourceSlotSchema],
-) -> tuple[ResourceSlotDraft, ...]:
+) -> list[ResourceSlotDraft, ...]:
     """Convert loaded slots, retaining required and multiplicity semantics."""
-    return tuple(
-        ResourceSlotDraft(
-            name=slot.name,
-            resource_type=slot.resource_type.name,
-            direction=slot.direction,
-            required=slot.required,
-            multiple=slot.multiple,
-        )
-        for slot in slots
-    )
+    return [
+            ResourceSlotDraft(
+                name=slot.name,
+                resource_type=slot.resource_type.name,
+                direction=slot.direction,
+                required=slot.required,
+                multiple=slot.multiple,
+            )
+            for slot in template.resource_slots
+            if slot.name not in BUILTIN_SLOT_NAMES
+        ]
 
 
 def resource_template_draft(model: ResourceTemplateSchema) -> ResourceTemplateDraft:
@@ -287,23 +292,48 @@ def resource_template_draft(model: ResourceTemplateSchema) -> ResourceTemplateDr
 def process_template_draft(model: ProcessTemplateSchema) -> ProcessTemplateDraft:
     """Convert a loaded process template, preserving step order and bindings."""
     return ProcessTemplateDraft(
-        id=model.id,
-        name=model.name,
-        version=model.version,
-        labels=model.labels,
-        resource_slots=resource_slot_drafts(model.resource_slots),
-        steps=[
-            StepTemplateDraft(
-                name=step.name,
-                role_bindings={
-                    role: slot.name for role, slot in step.resource_slots.items()
-                },
-                parameter_groups=attribute_group_drafts(step.attribute_group_templates),
+                id=model.id,
+                name=model.name,
+                version=model.version,
+                labels=model.labels,
+                resource_slots=[
+                    ResourceSlotDraft(
+                        name=slot.name,
+                        resource_type=slot.resource_type.name,
+                        direction=slot.direction,
+                        required=slot.required,
+                        multiple=slot.multiple,
+                    )
+                    for slot in model.resource_slots
+                    if slot.name not in BUILTIN_SLOT_NAMES
+                ],
+                steps=[
+                    StepTemplateDraft(
+                        name=step.name,
+                        role_bindings={
+                            role: slot.name
+                            for role, slot in step.resource_slots.items()
+                        },
+                        parameter_groups=[
+                            AttributeGroupDraft(
+                                name=group.name,
+                                attributes=[
+                                    AttributeDraft(
+                                        name=attribute.name,
+                                        type=attribute.value_type,
+                                        unit=attribute.unit or "",
+                                        default=attribute.default_value,
+                                        metadata=attribute.metadata or {},
+                                    )
+                                    for attribute in group.attribute_templates
+                                ],
+                            )
+                            for group in step.attribute_group_templates
+                        ],
+                    )
+                    for step in model.step_templates.values()
+                ],
             )
-            for step in model.step_templates.values()
-        ],
-    )
-
 
 def _require_unique(items, kind: str) -> None:
     seen: set[str] = set()

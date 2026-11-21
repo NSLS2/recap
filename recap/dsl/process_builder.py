@@ -42,6 +42,7 @@ from recap.exceptions import (
     RecapNotFoundError,
 )
 from recap.lifecycle import LifecycleStatus
+from recap.run_resource import BUILTIN_SLOT_NAMES
 from recap.schemas.attribute import AttributeTemplateValidator
 from recap.schemas.namespace import NamespaceContext
 from recap.schemas.process import (
@@ -277,6 +278,8 @@ class ProcessTemplateBuilder:
         multiple: bool = False,
     ) -> "ProcessTemplateBuilder":
         """Add typed input/output resource slot after validating direction."""
+        if name in BUILTIN_SLOT_NAMES:
+            raise ValueError(f"Resource slot name {name!r} is reserved")
         existing = next(
             (slot for slot in self._draft_resource_slots if slot.name == name), None
         )
@@ -353,7 +356,11 @@ class ProcessTemplateBuilder:
             name=self.name,
             version=self.version,
             labels=self._draft_labels,
-            resource_slots=self._draft_resource_slots,
+            resource_slots=[
+                slot
+                for slot in self._draft_resource_slots
+                if slot.name not in BUILTIN_SLOT_NAMES
+            ],
             steps=[step._build_draft() for step in self._draft_steps],
         )
 

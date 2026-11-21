@@ -1,25 +1,38 @@
 """Remote command writes and REST read parity."""
 
+import json
+from contextlib import ExitStack
 from unittest.mock import patch
 from uuid import uuid4
 
 import httpx2
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 
+from recap.adapter.http_transport import HTTPTransport
 from recap.adapter.rest import RESTAdapter
 from recap.client import RecapClient
+from recap.client.backend import ClientBackend
 from recap.commands.context import build_local_command_context
 from recap.commands.models import (
     CopyProcessRun,
     CopyResource,
     CreateProcessRun,
+    CreateProcessTemplate,
     CreateResource,
     SetLifecycleStatus,
     UpdateProcessRun,
+    UpdateProcessTemplate,
     UpdateResource,
 )
-from recap.dsl.drafts import ChildStepDraft, ProcessRunDraft
+from recap.dsl.drafts import (
+    ChildStepDraft,
+    ProcessRunDraft,
+    ProcessTemplateDraft,
+    ResourceSlotDraft,
+    StepTemplateDraft,
+)
 from recap.dsl.query import QuerySpec
 from recap.exceptions import (
     RecapAuthenticationError,
@@ -41,11 +54,13 @@ from recap.schemas.resource import (
     ResourceTemplateSchema,
 )
 from recap.server.app import create_app
+from recap.tests.conftest import _loopback_transport
 from recap.tests.helpers.entity_fixtures import (
     record_loaded_plate,
     setup_plate_workflow,
 )
 from recap.utils.general import Direction
+from recap.utils.migrations import apply_migrations
 
 
 def seed_command_namespace(client):
@@ -53,6 +68,362 @@ def seed_command_namespace(client):
     client.create_namespace("beamline/amx")
     scoped = client.namespace("beamline/amx")
     return scoped
+
+
+def _assert_built_in_slots(template, ordinary_names=()):
+    names = [slot.name for slot in template.resource_slots]
+    assert sorted(names) == sorted([*ordinary_names, "input_runs", "this_run"])
+    slots = {slot.name: slot for slot in template.resource_slots}
+    for name, direction, multiple in [
+        ("input_runs", Direction.input, True),
+        ("this_run", Direction.output, False),
+    ]:
+        slot = slots[name]
+        assert (slot.direction, slot.multiple, slot.required) == (
+            direction,
+            multiple,
+            False,
+        )
+        assert slot.resource_type.name == "process_run"
+    assert slots["input_runs"].resource_type.id == slots["this_run"].resource_type.id
+
+
+def test_process_templates_have_built_in_slots(command_client):
+    scoped = seed_command_namespace(command_client)
+    resource_template_ids = {
+        template.id
+        for template in scoped.connection_state.backend.query(
+            ResourceTemplateSchema,
+            QuerySpec(include_mutable=True),
+            namespace_path=scoped.namespace_path,
+        )
+    }
+    with scoped.build_process_template("Analyze", "1.0") as builder:
+        builder.add_step("Reason").bind_slot("evidence", "input_runs").bind_slot(
+            "result", "this_run"
+        ).close_step()
+        body = builder.changes().fields["draft"]
+        assert body["resource_slots"] == []
+        assert body["steps"][0]["role_bindings"] == {
+            "evidence": "input_runs",
+            "result": "this_run",
+        }
+    _assert_built_in_slots(builder.template)
+    assert {
+        role: slot.name
+        for role, slot in builder.template.step_templates[
+            "Reason"
+        ].resource_slots.items()
+    } == {"evidence": "input_runs", "result": "this_run"}
+
+    with scoped.build_process_template(
+        process_template_id=builder.template.id
+    ) as editor:
+        assert not editor.changes().fields
+        editor.add_resource_slot(
+            "extra", "thing", Direction.input, create_resource_type=True
+        )
+        assert [
+            slot["name"] for slot in editor.changes().fields["draft"]["resource_slots"]
+        ] == ["extra"]
+    _assert_built_in_slots(editor.template, ["extra"])
+    with scoped.build_process_template(
+        process_template_id=builder.template.id
+    ) as editor:
+        model = editor.get_model()
+        model.labels = ["edited"]
+        editor.set_model(model)
+        assert [
+            slot["name"] for slot in editor.changes().fields["draft"]["resource_slots"]
+        ] == ["extra"]
+    _assert_built_in_slots(editor.template, ["extra"])
+    assert editor.template.labels == ["edited"]
+    assert {
+        role: slot.name
+        for role, slot in editor.template.step_templates[
+            "Reason"
+        ].resource_slots.items()
+    } == {"evidence": "input_runs", "result": "this_run"}
+
+    assert {
+        template.id
+        for template in scoped.connection_state.backend.query(
+            ResourceTemplateSchema,
+            QuerySpec(include_mutable=True),
+            namespace_path=scoped.namespace_path,
+        )
+    } == resource_template_ids
+
+
+@pytest.mark.parametrize("reserved", ["input_runs", "this_run"])
+def test_built_in_slot_names_are_reserved_in_builder(command_client, reserved):
+    scoped = seed_command_namespace(command_client)
+    builder = scoped.build_process_template("Bad", "1.0")
+    before = builder.changes().fields
+    with pytest.raises(ValueError) as error:
+        builder.add_resource_slot(
+            reserved, "thing", Direction.output, create_resource_type=True
+        )
+    assert str(error.value) == f"Resource slot name {reserved!r} is reserved"
+    assert builder.changes().fields == before
+
+
+@pytest.mark.parametrize("reserved", ["input_runs", "this_run"])
+def test_built_in_slot_names_are_reserved_in_draft(reserved):
+    with pytest.raises(ValueError) as error:
+        ProcessTemplateDraft(
+            name="Bad",
+            version="1.0",
+            resource_slots=[
+                ResourceSlotDraft(
+                    name=reserved, resource_type="thing", direction=Direction.input
+                )
+            ],
+        )
+    assert error.value.errors()[0]["ctx"]["error"].args == (
+        f"Resource slot name {reserved!r} is reserved",
+    )
+
+
+def test_built_in_slots_do_not_allow_unknown_role_targets():
+    with pytest.raises(ValueError, match="references unknown resource slot 'missing'"):
+        ProcessTemplateDraft(
+            name="Bad",
+            version="1.0",
+            steps=[
+                StepTemplateDraft(name="Reason", role_bindings={"input": "missing"})
+            ],
+        )
+
+
+def test_built_in_slot_reconstruction_preserves_noop_edits(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Empty", "1.0") as builder:
+        pass
+    _assert_built_in_slots(builder.template)
+    with builder:
+        builder.set_model(builder.get_model())
+        assert not builder.changes().fields
+    with scoped.build_process_template("Empty", "1.0", on_existing="silent") as reused:
+        assert not reused.changes().fields
+    assert reused.template.id == builder.template.id
+    assert reused.template.revision == builder.template.revision
+    with scoped.build_process_template(
+        process_template_id=builder.template.id
+    ) as editor:
+        assert not editor.changes().fields
+        editor.set_model(editor.get_model())
+        assert not editor.changes().fields
+    assert editor.template.revision == builder.template.revision
+    assert editor.template.modified_date == builder.template.modified_date
+    with scoped.build_process_template(
+        process_template_id=builder.template.id
+    ) as editor:
+        editor.finalize()
+    active = editor.template
+    with scoped.build_process_template(process_template_id=active.id) as editor:
+        editor.set_model(editor.get_model())
+        assert not editor.changes().fields
+    assert editor.template.revision == active.revision
+    with (
+        pytest.raises(RecapConflictError),
+        scoped.build_process_template(process_template_id=active.id) as editor,
+    ):
+        model = editor.get_model()
+        model.labels = ["not allowed"]
+        editor.set_model(model)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_built_in_slots_direct_commands_replay_without_changing_drafts(
+    command_client, operation
+):
+    scoped = seed_command_namespace(command_client)
+    writer = scoped.connection_state.backend.writer
+    draft = ProcessTemplateDraft(
+        name="Analyze",
+        version="1.0",
+        resource_slots=[
+            ResourceSlotDraft(
+                name="source",
+                resource_type="thing",
+                direction=Direction.input,
+                create_resource_type=True,
+            )
+        ],
+        steps=[
+            StepTemplateDraft(
+                name="Reason",
+                role_bindings={
+                    "evidence": "input_runs",
+                    "result": "this_run",
+                    "source": "source",
+                },
+            )
+        ],
+    )
+    if operation == "create":
+        command = CreateProcessTemplate(
+            namespace_path=scoped.namespace_path, draft=draft
+        )
+    else:
+        with scoped.build_process_template("Analyze", "1.0") as builder:
+            pass
+        command = UpdateProcessTemplate(
+            template_id=builder.template.id,
+            expected_revision=builder.template.revision,
+            draft=draft,
+        )
+    body = command.model_dump(mode="json")
+    assert body["draft"]["resource_slots"] == [
+        {
+            "name": "source",
+            "resource_type": "thing",
+            "direction": "input",
+            "required": True,
+            "create_resource_type": True,
+        }
+    ]
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    original = writer.execute(command, context)
+    _assert_built_in_slots(original, ["source"])
+    snapshot = original.model_dump(mode="json")
+    with scoped.build_process_template(process_template_id=original.id) as editor:
+        model = editor.get_model()
+        model.labels = ["later"]
+        editor.set_model(model)
+    replay = writer.execute(command, context)
+    assert replay.model_dump(mode="json") == snapshot
+    assert command.model_dump(mode="json") == body
+    assert draft.model_dump(mode="json") == body["draft"]
+    _assert_built_in_slots(editor.template, ["source"])
+
+
+def test_built_in_slots_are_absent_from_remote_template_request_bodies(
+    rest_loopback_client,
+):
+    scoped = seed_command_namespace(rest_loopback_client)
+    http_client = scoped.connection_state.backend.writer._transport._client
+    bodies = []
+
+    def record(request):
+        if "/api/v1/process-templates/" in request.url.path and request.method in {
+            "POST",
+            "PATCH",
+        }:
+            bodies.append(json.loads(request.content))
+
+    http_client.event_hooks["request"].append(record)
+    try:
+        with scoped.build_process_template("Analyze", "1.0") as builder:
+            builder.add_step("Reason").bind_slot("evidence", "input_runs").close_step()
+        with scoped.build_process_template(
+            process_template_id=builder.template.id
+        ) as editor:
+            editor.add_resource_slot(
+                "extra", "thing", Direction.input, create_resource_type=True
+            )
+        with scoped.build_process_template(
+            process_template_id=builder.template.id
+        ) as editor:
+            model = editor.get_model()
+            model.labels = ["edited"]
+            editor.set_model(model)
+        with scoped.build_process_template(
+            process_template_id=builder.template.id
+        ) as editor:
+            editor.set_model(editor.get_model())
+            assert not editor.changes().fields
+    finally:
+        http_client.event_hooks["request"].remove(record)
+    assert len(bodies) == 3
+    drafts = [body.get("draft", body) for body in bodies]
+    assert [[slot["name"] for slot in body["resource_slots"]] for body in drafts] == [
+        [],
+        ["extra"],
+        ["extra"],
+    ]
+    assert all(
+        body["steps"][0]["role_bindings"] == {"evidence": "input_runs"}
+        for body in drafts
+    )
+
+
+@pytest.mark.parametrize("transport", ["local", "remote"])
+def test_built_in_backfilled_template_can_be_reopened_and_edited(tmp_path, transport):
+    path = tmp_path / "backfilled.db"
+    url = f"sqlite:///{path}"
+    apply_migrations(url, revision="d6b8a3c1f920")
+    template_id = uuid4()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            namespace_id = conn.scalar(text("SELECT id FROM namespace WHERE path=''"))
+            conn.execute(
+                text("""
+                INSERT INTO process_template
+                    (id, name, version, namespace_id, status, revision)
+                VALUES (:id, 'Backfilled', '1.0', :ns, 'MUTABLE', 1)
+            """),
+                {"id": template_id.hex, "ns": namespace_id},
+            )
+        apply_migrations(url)
+    finally:
+        engine.dispose()
+    with ExitStack() as stack:
+        if transport == "local":
+            client = stack.enter_context(RecapClient.from_sqlite(path))
+        else:
+            app_client = stack.enter_context(
+                TestClient(create_app(path, api_key="loopback-secret"))
+            )
+            http_transport = HTTPTransport("loopback-secret")
+            http_transport._client.close()
+            http_transport._client = httpx2.Client(
+                transport=_loopback_transport(app_client)
+            )
+            rest = RESTAdapter("http://recap.test", _transport=http_transport)
+            client = stack.enter_context(
+                RecapClient._from_backends(
+                    ClientBackend(
+                        reader=rest,
+                        writer=rest,
+                        namespaces=rest,
+                        namespace_writer=rest,
+                        context_resolver=rest,
+                        permissions=rest,
+                    ),
+                    namespace="",
+                )
+            )
+        with client.build_process_template(process_template_id=template_id) as builder:
+            _assert_built_in_slots(builder.template)
+            assert not builder.changes().fields
+            builder.set_model(builder.get_model())
+            assert not builder.changes().fields
+        assert builder.template.revision == 1
+        with client.build_process_template(process_template_id=template_id) as builder:
+            builder.add_resource_slot(
+                "extra", "thing", Direction.input, create_resource_type=True
+            )
+            builder.add_step("Reason").bind_slot("evidence", "input_runs").bind_slot(
+                "result", "this_run"
+            ).close_step()
+        _assert_built_in_slots(builder.template, ["extra"])
+        with client.build_process_template(process_template_id=template_id) as builder:
+            model = builder.get_model()
+            model.labels = ["edited"]
+            builder.set_model(model)
+        _assert_built_in_slots(builder.template, ["extra"])
+        assert {
+            role: slot.name
+            for role, slot in builder.template.step_templates[
+                "Reason"
+            ].resource_slots.items()
+        } == {
+            "evidence": "input_runs",
+            "result": "this_run",
+        }
 
 
 def _seed_pool(scoped):
@@ -787,6 +1158,8 @@ def test_slot_multiple_flag_has_local_remote_parity(command_client):
     assert {slot.name: slot.multiple for slot in again.template.resource_slots} == {
         "samples": True,
         "result": False,
+        "input_runs": True,
+        "this_run": False,
     }
     with scoped.build_process_template(
         process_template_id=template.template.id
@@ -798,6 +1171,8 @@ def test_slot_multiple_flag_has_local_remote_parity(command_client):
     assert {slot.name: slot.multiple for slot in loaded.template.resource_slots} == {
         "samples": True,
         "result": False,
+        "input_runs": True,
+        "this_run": False,
     }
     with pytest.raises(ValueError, match="already exists with different"):
         loaded.add_resource_slot("samples", "sample", Direction.input)

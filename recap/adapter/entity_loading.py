@@ -10,7 +10,12 @@ from recap.adapter.entity_records import POLICIES_BY_ORM
 from recap.adapter.hydration_relations import index_children
 from recap.adapter.query_loaders import property_loader_options, resolve_loader_options
 from recap.db.attribute import AttributeGroupTemplate, AttributeValue
-from recap.db.process import ProcessRun, ResourceAssignment, ResourceSlot
+from recap.db.process import (
+    ProcessRun,
+    ProcessTemplate,
+    ResourceAssignment,
+    ResourceSlot,
+)
 from recap.db.resource import Resource, ResourceTemplate
 from recap.db.step import Parameter, Step, StepTemplate, StepTemplateResourceSlotBinding
 from recap.schemas.process import ProcessRunSchema, ProcessTemplateSchema
@@ -237,6 +242,15 @@ class _GraphPreparation(EntityBatchCollector):
             selectinload(ProcessRun.template),
             *resolve_loader_options(ProcessRunSchema, sorted(preloads), None),
         ]
+        if "template" in preloads:
+            options.append(
+                chain_load(
+                    ProcessRun.template,
+                    ProcessTemplate.resource_slots,
+                    ResourceSlot.resource_type,
+                    joined=(ResourceSlot.resource_type,),
+                )
+            )
         required = {"template"}
         if requested & {"steps", "steps.parameters", "resources"}:
             required.add("steps")
@@ -266,11 +280,20 @@ class _GraphPreparation(EntityBatchCollector):
         _load_missing(self.session, rows, required, options)
 
     def _prepare_process_template(self, rows, requested):
+        options = resolve_loader_options(ProcessTemplateSchema, sorted(requested), None)
+        if "resource_slots" in requested:
+            options.append(
+                chain_load(
+                    ProcessTemplate.resource_slots,
+                    ResourceSlot.resource_type,
+                    joined=(ResourceSlot.resource_type,),
+                )
+            )
         _load_missing(
             self.session,
             rows,
             requested,
-            resolve_loader_options(ProcessTemplateSchema, sorted(requested), None),
+            options,
         )
 
     def _prepare_step(self, rows, requested):
