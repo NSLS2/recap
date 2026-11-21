@@ -28,7 +28,10 @@ from recap.dsl.drafts import (
     ProcessTemplateDraft,
     ResourceSlotDraft,
     StepTemplateDraft,
+    attribute_group_drafts,
     draft_copy,
+    process_template_draft,
+    resource_slot_drafts,
 )
 from recap.dsl.query import QuerySpec
 from recap.exceptions import (
@@ -344,49 +347,7 @@ class ProcessTemplateBuilder:
 
     def _build_draft(self) -> ProcessTemplateDraft:
         if self._draft_model is not None:
-            model = self._draft_model
-            return ProcessTemplateDraft(
-                id=model.id,
-                name=model.name,
-                version=model.version,
-                labels=model.labels,
-                resource_slots=[
-                    ResourceSlotDraft(
-                        name=slot.name,
-                        resource_type=slot.resource_type.name,
-                        direction=slot.direction,
-                        required=slot.required,
-                        multiple=slot.multiple,
-                    )
-                    for slot in model.resource_slots
-                ],
-                steps=[
-                    StepTemplateDraft(
-                        name=step.name,
-                        role_bindings={
-                            role: slot.name
-                            for role, slot in step.resource_slots.items()
-                        },
-                        parameter_groups=[
-                            AttributeGroupDraft(
-                                name=group.name,
-                                attributes=[
-                                    AttributeDraft(
-                                        name=attribute.name,
-                                        type=attribute.value_type,
-                                        unit=attribute.unit or "",
-                                        default=attribute.default_value,
-                                        metadata=attribute.metadata or {},
-                                    )
-                                    for attribute in group.attribute_templates
-                                ],
-                            )
-                            for group in step.attribute_group_templates
-                        ],
-                    )
-                    for step in model.step_templates.values()
-                ],
-            )
+            return process_template_draft(self._draft_model)
         return ProcessTemplateDraft(
             id=self._template.id,
             name=self.name,
@@ -417,33 +378,15 @@ class ProcessTemplateBuilder:
         self.version = template.version
         self._expected_revision = template.revision
         self._draft_labels = list(template.labels)
-        self._draft_resource_slots = [
-            ResourceSlotDraft(
-                name=slot.name,
-                resource_type=slot.resource_type.name,
-                direction=slot.direction,
-                required=slot.required,
-                multiple=slot.multiple,
-            )
-            for slot in template.resource_slots
-        ]
+        self._draft_resource_slots = list(resource_slot_drafts(template.resource_slots))
         for step in template.step_templates.values():
             step_builder = StepTemplateBuilder(parent=self, draft_name=step.name)
             step_builder._draft_role_bindings.update(
                 {role: slot.name for role, slot in step.resource_slots.items()}
             )
-            for group in step.attribute_group_templates:
+            for group in attribute_group_drafts(step.attribute_group_templates):
                 group_builder = DraftAttributeGroupBuilder(group.name, step_builder)
-                group_builder._attributes.extend(
-                    AttributeDraft(
-                        name=attribute.name,
-                        type=attribute.value_type,
-                        unit=attribute.unit or "",
-                        default=attribute.default_value,
-                        metadata=attribute.metadata or {},
-                    )
-                    for attribute in group.attribute_templates
-                )
+                group_builder._attributes.extend(group.attributes)
                 step_builder._draft_parameter_groups.append(group_builder)
             self._draft_steps.append(step_builder)
         self._last_draft = self._build_draft()

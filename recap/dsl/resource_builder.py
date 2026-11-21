@@ -23,7 +23,9 @@ from recap.dsl.drafts import (
     AttributeDraft,
     AttributeGroupDraft,
     ResourceTemplateDraft,
+    attribute_group_drafts,
     draft_copy,
+    resource_template_draft,
 )
 from recap.dsl.query import QuerySpec
 from recap.exceptions import (
@@ -1052,34 +1054,7 @@ class ResourceTemplateBuilder:
 
     def _build_draft(self) -> ResourceTemplateDraft:
         if self._draft_model is not None:
-            model = self._draft_model
-            return ResourceTemplateDraft(
-                id=model.id,
-                name=model.name,
-                version=model.version,
-                labels=model.labels,
-                type_names=[resource_type.name for resource_type in model.types],
-                property_groups=[
-                    AttributeGroupDraft(
-                        name=group.name,
-                        attributes=[
-                            AttributeDraft(
-                                name=attribute.name,
-                                type=attribute.value_type,
-                                unit=attribute.unit or "",
-                                default=attribute.default_value,
-                                metadata=attribute.metadata or {},
-                            )
-                            for attribute in group.attribute_templates
-                        ],
-                    )
-                    for group in model.attribute_group_templates
-                ],
-                children=[
-                    ResourceTemplateBuilder._draft_from_model(child)
-                    for child in model.children.values()
-                ],
-            )
+            return resource_template_draft(self._draft_model)
         return ResourceTemplateDraft(
             id=self._template.id,
             name=self.name,
@@ -1087,36 +1062,6 @@ class ResourceTemplateBuilder:
             type_names=self.type_names or (),
             property_groups=self._draft_groups,
             children=[child._build_draft() for child in self._draft_children],
-        )
-
-    @staticmethod
-    def _draft_from_model(model: ResourceTemplateSchema) -> ResourceTemplateDraft:
-        return ResourceTemplateDraft(
-            id=model.id,
-            name=model.name,
-            version=model.version,
-            labels=model.labels,
-            type_names=[resource_type.name for resource_type in model.types],
-            property_groups=[
-                AttributeGroupDraft(
-                    name=group.name,
-                    attributes=[
-                        AttributeDraft(
-                            name=attribute.name,
-                            type=attribute.value_type,
-                            unit=attribute.unit or "",
-                            default=attribute.default_value,
-                            metadata=attribute.metadata or {},
-                        )
-                        for attribute in group.attribute_templates
-                    ],
-                )
-                for group in model.attribute_group_templates
-            ],
-            children=[
-                ResourceTemplateBuilder._draft_from_model(child)
-                for child in model.children.values()
-            ],
         )
 
     def _initialize_command_update(self, resource_template_id: UUID) -> None:
@@ -1140,22 +1085,9 @@ class ResourceTemplateBuilder:
         self.version = template.version
         self._expected_revision = template.revision
         self.type_names = [resource_type.name for resource_type in template.types]
-        self._draft_groups = [
-            AttributeGroupDraft(
-                name=group.name,
-                attributes=[
-                    AttributeDraft(
-                        name=attribute.name,
-                        type=attribute.value_type,
-                        unit=attribute.unit or "",
-                        default=attribute.default_value,
-                        metadata=attribute.metadata or {},
-                    )
-                    for attribute in group.attribute_templates
-                ],
-            )
-            for group in template.attribute_group_templates
-        ]
+        self._draft_groups = list(
+            attribute_group_drafts(template.attribute_group_templates)
+        )
         self._last_draft = self._build_draft()
         self._submitted = True
 

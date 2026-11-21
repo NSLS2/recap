@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Annotated, Any
 from uuid import UUID
 
 from pydantic import (
@@ -17,6 +18,11 @@ from pydantic import (
 from recap.schemas.attribute import AttributeTemplateValidator, TypeName
 from recap.utils.dsl import ReadOnlyMixin, read_only_view
 from recap.utils.general import Direction
+
+if TYPE_CHECKING:
+    from recap.schemas.attribute import AttributeGroupTemplateSchema
+    from recap.schemas.process import ProcessTemplateSchema
+    from recap.schemas.resource import ResourceSlotSchema, ResourceTemplateSchema
 
 
 class DraftModel(BaseModel):
@@ -225,6 +231,78 @@ class ProcessRunDraft(DraftModel):
     copy_assignments: tuple[str, ...] = ()
     steps: dict[str, ProcessRunStepDraft] = Field(default_factory=dict)
     child_steps: tuple[ChildStepDraft, ...] = ()
+
+
+def attribute_group_drafts(
+    groups: Iterable[AttributeGroupTemplateSchema],
+) -> tuple[AttributeGroupDraft, ...]:
+    """Convert loaded attribute groups to detached definition drafts."""
+    return tuple(
+        AttributeGroupDraft(
+            name=group.name,
+            attributes=tuple(
+                AttributeDraft(
+                    name=attribute.name,
+                    type=attribute.value_type,
+                    unit=attribute.unit or "",
+                    default=attribute.default_value,
+                    metadata=attribute.metadata or {},
+                )
+                for attribute in group.attribute_templates
+            ),
+        )
+        for group in groups
+    )
+
+
+def resource_slot_drafts(
+    slots: Iterable[ResourceSlotSchema],
+) -> tuple[ResourceSlotDraft, ...]:
+    """Convert loaded slots, retaining required and multiplicity semantics."""
+    return tuple(
+        ResourceSlotDraft(
+            name=slot.name,
+            resource_type=slot.resource_type.name,
+            direction=slot.direction,
+            required=slot.required,
+            multiple=slot.multiple,
+        )
+        for slot in slots
+    )
+
+
+def resource_template_draft(model: ResourceTemplateSchema) -> ResourceTemplateDraft:
+    """Convert a loaded resource template and its owned descendants."""
+    return ResourceTemplateDraft(
+        id=model.id,
+        name=model.name,
+        version=model.version,
+        labels=model.labels,
+        type_names=[resource_type.name for resource_type in model.types],
+        property_groups=attribute_group_drafts(model.attribute_group_templates),
+        children=[resource_template_draft(child) for child in model.children.values()],
+    )
+
+
+def process_template_draft(model: ProcessTemplateSchema) -> ProcessTemplateDraft:
+    """Convert a loaded process template, preserving step order and bindings."""
+    return ProcessTemplateDraft(
+        id=model.id,
+        name=model.name,
+        version=model.version,
+        labels=model.labels,
+        resource_slots=resource_slot_drafts(model.resource_slots),
+        steps=[
+            StepTemplateDraft(
+                name=step.name,
+                role_bindings={
+                    role: slot.name for role, slot in step.resource_slots.items()
+                },
+                parameter_groups=attribute_group_drafts(step.attribute_group_templates),
+            )
+            for step in model.step_templates.values()
+        ],
+    )
 
 
 def _require_unique(items, kind: str) -> None:
