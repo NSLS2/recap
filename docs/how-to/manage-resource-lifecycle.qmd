@@ -22,6 +22,21 @@ with namespace.build_resource(resource_id=plate.id) as builder:
 
 Activation and preceding edits commit when builder exits normally.
 
+### Resources frozen by a process run
+
+Finalizing a process run freezes the graph roots of its run-level outputs. It
+also freezes input roots unless the selected input or one of its ancestors is
+a run-level output of a different run. Step-specific selections do not establish
+producer ownership.
+
+The other run need not be finalized: a finalized run can reference the
+still-editable output of an unfinished run. Such inputs keep their existing
+mutable, active, or archived state. A resource assigned as an output of the run
+being finalized still freezes, even if it is also an input or has another
+producer. Archived outputs and unproduced archived inputs cannot be frozen.
+The same rule applies to resources newly assigned to a finalized run with
+`in_place=True`; existing assignments are not frozen again.
+
 ### Finalize children in bulk
 
 By default, `finalize()` uses `recursive_depth=0`, targeting only the resource

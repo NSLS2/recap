@@ -49,6 +49,7 @@ from recap.db.process import (
     ResourceSlot,
     _resource_root,
     allow_in_place_edit,
+    resources_frozen_by,
 )
 from recap.db.resource import (
     Property,
@@ -1700,6 +1701,7 @@ class CommandService:
                     prepare_run_links(session, run, template_slots=bool(assignments))
                 resource_maps = {}
                 if assignments is not None or copy_assignments:
+                    previous_assignments = set(run.assignments.rows())
                     resource_maps = self._apply_run_assignments(
                         session,
                         run,
@@ -1708,12 +1710,14 @@ class CommandService:
                         copy_assignments=copy_assignments,
                     )
                     if run.status is LifecycleStatus.ACTIVE:
-                        # A finalized run must never reference mutable data;
-                        # mirror finalize() for resources assigned in place.
-                        for assignment in run.assignments.rows():
-                            if assignment.resource_slot.name not in assignments:
-                                continue
-                            root = _resource_root(assignment.resource)
+                        added_assignments = [
+                            row
+                            for row in run.assignments.rows()
+                            if row not in previous_assignments
+                        ]
+                        for root in resources_frozen_by(
+                            session, run, added_assignments
+                        ):
                             if root.status is LifecycleStatus.ARCHIVED:
                                 raise CommandConflictError(
                                     "Cannot assign an archived resource "

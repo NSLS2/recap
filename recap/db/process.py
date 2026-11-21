@@ -1,5 +1,6 @@
 import typing
 from collections import namedtuple
+from collections.abc import Iterable
 from contextlib import nullcontext
 from uuid import UUID, uuid4
 
@@ -11,6 +12,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     inspect,
+    select,
 )
 from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import (
@@ -413,6 +415,139 @@ def _resource_root(resource):
     return current
 
 
+def resources_frozen_by(  # noqa: C901
+    session: Session,
+    run: ProcessRun,
+    assignments: Iterable[ResourceAssignment] | None = None,
+) -> list["Resource"]:
+    """Return roots owned by outputs or inputs without another run-level producer.
+
+    Producer lifecycle does not matter. A selected input or any of its ancestors
+    may be produced elsewhere; step overrides do not establish that ownership.
+    Persisted producer rows are reconciled with the session's unflushed changes.
+    """
+    from recap.adapter.entity_loading import load_resource_ancestors
+
+    with session.no_autoflush:
+        rows = list(run.assignments.rows() if assignments is None else assignments)
+        rows = [row for row in rows if row.step_id is None and row.step is None]
+        resources = list(
+            dict.fromkeys(row.resource for row in rows if row.resource is not None)
+        )
+        # Pending children can have persisted parents. Prepare all missing lineage
+        # together, without loading the resource's assignment backlinks.
+        missing = set()
+        for resource in resources:
+            current = resource
+            while current is not None:
+                if "parent" in inspect(current).unloaded:
+                    if current.parent_id is not None and current.id is not None:
+                        missing.add(current.id)
+                    break
+                current = current.parent
+        if missing:
+            load_resource_ancestors(session, missing)
+
+        lineage = {}
+        for resource in resources:
+            ancestors = [resource]
+            while (parent := _relationship_value(ancestors[-1], "parent")) is not None:
+                ancestors.append(parent)
+            lineage[resource] = ancestors
+        candidates = {
+            ancestor
+            for row in rows
+            if row.resource is not None
+            and row.resource_slot.direction is Direction.input
+            for ancestor in lineage[row.resource]
+        }
+        candidate_ids = {
+            resource.id for resource in candidates if resource.id is not None
+        }
+        producers = {}
+        if candidate_ids:
+            stmt = (
+                select(ResourceAssignment.id, ResourceAssignment.resource_id)
+                .join(
+                    ResourceSlot, ResourceAssignment.resource_slot_id == ResourceSlot.id
+                )
+                .where(
+                    ResourceAssignment.resource_id.in_(candidate_ids),
+                    ResourceAssignment.step_id.is_(None),
+                    ResourceSlot.direction == Direction.output,
+                )
+            )
+            if run.id is not None:
+                stmt = stmt.where(ResourceAssignment.process_run_id != run.id)
+            producers = dict(session.execute(stmt).all())
+
+        deleted = set(session.deleted)
+        removed_from_collection = set()
+        for owner in tuple(session.dirty):
+            if isinstance(owner, ProcessRun):
+                removed_from_collection.update(
+                    inspect(owner).attrs.assignments.history.deleted
+                )
+        changed = (
+            set(session.new) | set(session.dirty) | deleted | removed_from_collection
+        )
+        pending_produced = set()
+
+        # Relationship edits do not synchronize their foreign keys until flush;
+        # direct FK edits likewise can leave a loaded relationship stale.
+        def link(row, name):
+            foreign_key = f"{name}_id"
+            if inspect(row).attrs[foreign_key].history.has_changes():
+                return None, getattr(row, foreign_key)
+            value = getattr(row, name)
+            return value, value.id if value is not None else getattr(row, foreign_key)
+
+        for row in changed:
+            if not isinstance(row, ResourceAssignment):
+                continue
+            producers.pop(row.id, None)
+            if row in deleted:
+                continue
+            # Collection history also records transfers. Only rows with no
+            # surviving mapped owner are orphans; other producers still count.
+            if row in removed_from_collection and row.process_run is None:
+                continue
+            owner, owner_id = link(row, "process_run")
+            step, step_id = link(row, "step")
+            resource, resource_id = link(row, "resource")
+            slot, slot_id = link(row, "resource_slot")
+            if slot is None and slot_id is not None:
+                slot = session.get(ResourceSlot, slot_id)
+            if (
+                owner is run
+                or (run.id is not None and owner_id == run.id)
+                or (owner is None and owner_id is None)
+                or step is not None
+                or step_id is not None
+                or slot is None
+                or slot.direction is not Direction.output
+            ):
+                continue
+            if resource in candidates:
+                pending_produced.add(resource)
+            if resource_id in candidate_ids:
+                producers[row] = resource_id
+        produced_ids = set(producers.values())
+        roots = []
+        for row in rows:
+            if row.resource is None:
+                continue
+            ancestors = lineage[row.resource]
+            if row.resource_slot.direction is Direction.output or not any(
+                ancestor in pending_produced or ancestor.id in produced_ids
+                for ancestor in ancestors
+            ):
+                root = _resource_root(row.resource)
+                if root not in roots:
+                    roots.append(root)
+        return roots
+
+
 def _resource_template_root(template):
     from recap.db.resource import ROOT_RESOURCE_TEMPLATE_ID
 
@@ -522,9 +657,8 @@ def _enforce_provenance_lifecycle(session, flush_context, instances):  # noqa: C
             continue
         if obj.template is not None:
             obj.template.activate()
-        for assignment in obj.assignments.rows():
-            if assignment.resource is not None:
-                _resource_root(assignment.resource).activate()
+        for resource in resources_frozen_by(session, obj):
+            resource.activate()
 
     lifecycle_roots = {
         obj

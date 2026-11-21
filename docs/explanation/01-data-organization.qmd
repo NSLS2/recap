@@ -100,6 +100,17 @@ Slots separate a workflow's interface from concrete resources. Steps bind slots
 to roles such as `source`, `destination`, or `operator`, so the same template
 can run with different resource instances.
 
+A slot accepts one resource by default, or a set of independent resources when
+declared with `multiple=True`. A many slot avoids inventing a container resource
+for samples that do not share a real parent. Run assignments for a many slot are
+lists of assignment schemas; bound step roles are lists of resources even for
+a one-item selection. Single slots retain their scalar shape.
+
+Once saved, assignments are add-only: a many slot can gain resources, but an
+existing assignment cannot be removed or moved to another slot. Runtime child
+steps can select subsets of assigned resources or their descendants by role;
+these refinements leave the run-level assignments intact.
+
 ## Provenance graph
 
 Process runs connect resources into a directed provenance graph. A resource can

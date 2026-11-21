@@ -147,7 +147,18 @@ with namespace.build_process_run(process_run_id=run.id) as builder:
     builder.finalize()
 ```
 
-Finalization marks run active.
+Finalization marks the run active and freezes the graph roots of its run-level
+outputs and unproduced inputs. An input is considered produced elsewhere when
+the selected resource or any ancestor is a run-level output of a different run;
+step-specific selections do not count as producer outputs.
+
+A finalized run can therefore reference the still-editable output of an
+unfinished run. Inputs produced elsewhere retain their existing mutable, active,
+or archived state, regardless of the producer's lifecycle. Outputs of the run
+being finalized always freeze, even when also consumed as inputs. Archived
+outputs and unproduced archived inputs cannot be frozen. Adding assignments to
+a finalized run with `in_place=True` follows the same rule for the new
+assignments without revisiting old ones.
 
 ## Archive a run
 
