@@ -49,6 +49,7 @@ def test_query_request_serializes_complete_supported_query_spec():
     )
     expected = spec.model_dump(mode="json")
     expected.pop("include_mutable")
+    expected.pop("include_run_resources")
     assert request.spec == expected
     assert request.spec["filters"] == {"name": "sample"}
     assert request.entity == "resource"

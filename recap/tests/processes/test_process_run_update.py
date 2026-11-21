@@ -149,7 +149,12 @@ def test_deferred_process_run_finalization_keeps_all_assignments_without_duplica
     } == {
         "unchanged_dataset": unchanged.id,
         "changed_dataset": changed.id,
+        "this_run": builder.process_run.assigned_resources["this_run"].resource.id,
     }
+    assert (
+        builder.process_run.assigned_resources["this_run"].resource.process_run_id
+        == builder.process_run.id
+    )
 
 
 def test_process_run_exception_retains_assignment_and_finalize_request(client):

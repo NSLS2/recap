@@ -659,7 +659,11 @@ def test_builder_in_place_assignment_activates_resource(client):
     assert {
         name: assignment.resource.id
         for name, assignment in builder.process_run.assigned_resources.items()
-    } == {"unchanged_dataset": unchanged.id, "changed_dataset": changed.id}
+    } == {
+        "unchanged_dataset": unchanged.id,
+        "changed_dataset": changed.id,
+        "this_run": run.assigned_resources["this_run"].resource.id,
+    }
     with scoped.build_resource(resource_id=changed.id) as resource_builder:
         assert resource_builder.resource.status == LifecycleStatus.ACTIVE
 

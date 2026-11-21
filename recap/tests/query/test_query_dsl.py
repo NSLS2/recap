@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import pytest
 
+from recap.adapter.transport import QueryRequest
 from recap.db.attribute import AttributeGroupTemplate, AttributeTemplate
 from recap.db.process import ProcessRun, ProcessTemplate
 from recap.db.resource import Resource, ResourceTemplate, ResourceType
 from recap.db.step import StepTemplate
-from recap.dsl.query import Field
+from recap.dsl.query import Field, QuerySpec
 from recap.exceptions import UnloadedFieldError, UnloadedFieldWarning
+from recap.run_resource import PROCESS_RUN_RESOURCE_TEMPLATE_ID
 from recap.schemas.process import (
     ProcessRunSchema,
     ProcessTemplateSchema,
@@ -22,6 +24,126 @@ from recap.tests.helpers.query_graphs import (  # noqa: F401
     seed_process_run,
 )
 from recap.utils.database import get_or_create
+
+
+def test_run_resources_are_hidden_by_default(command_client):
+    scoped = command_client
+    with scoped.build_process_template("Analyze", "1.0"):
+        pass
+    with scoped.build_process_run("Run", "", "Analyze", "1.0") as builder:
+        builder.finalize()
+    run = builder.process_run
+    own = run.assigned_resources["this_run"].resource
+    resources = scoped.query_maker().resources()
+    assert resources.count() == 0
+    assert resources.all() == []
+    assert resources.filter(id=own.id).first() is None
+    assert resources.where(Field("id") == own.id).count() == 0
+    shown = (
+        resources.include_run_resources()
+        .filter(id=own.id)
+        .where(Field("name") == "Run")
+        .order_by(Field("name"))
+        .include_template()
+        .limit(2)
+        .offset(0)
+        .include_archived()
+    )
+    assert shown.count() == 1
+    assert shown.first().process_run_id == run.id
+    assert [r.id for r in shown.all()] == [own.id]
+    assert resources.count() == 0  # The original query is immutable.
+    graph = scoped.query_maker().process_runs().include_resources().first()
+    assert graph.assigned_resources["this_run"].resource.id == own.id
+    templates = scoped.query_maker().resource_templates().include_archived()
+    assert templates.filter(id=PROCESS_RUN_RESOURCE_TEMPLATE_ID).all() == []
+    assert templates.where(Field("id") == PROCESS_RUN_RESOURCE_TEMPLATE_ID).count() == 0
+    assert "__process_run__" not in [t.name for t in templates.all()]
+
+
+def test_run_resource_query_flag_is_omitted_unless_enabled():
+    default = QueryRequest.from_query(ResourceSchema, QuerySpec(), namespace_path="")
+    assert "include_run_resources" not in default.spec
+    enabled = QueryRequest.from_query(
+        ResourceSchema, QuerySpec(include_run_resources=True), namespace_path=""
+    )
+    assert enabled.spec["include_run_resources"] is True
+
+
+def test_run_resource_query_flag_survives_resource_helpers(read_client):
+    base = read_client.query_maker().resources().include_run_resources()
+    clones = [
+        base.filter(name="plate-1"),
+        base.where(Field("name") == "plate-1"),
+        base.order_by(Field("name")),
+        base.include("properties"),
+        base.limit(1),
+        base.offset(1),
+        base.include_archived(),
+        base.include_template(),
+        base.filter_property("height", eq=1),
+        base.under_parent(PROCESS_RUN_RESOURCE_TEMPLATE_ID),
+        base.descendants(PROCESS_RUN_RESOURCE_TEMPLATE_ID),
+    ]
+    assert all(q._spec.include_run_resources is True for q in clones)
+
+
+def test_run_resource_opt_in_keeps_existing_namespace_and_lifecycle_filters(
+    command_client,
+):
+    command_client.create_namespace("parent")
+    command_client.create_namespace("parent/child")
+    command_client.create_namespace("sibling")
+    parent = command_client.namespace("parent")
+    child = command_client.namespace("parent/child")
+    sibling = command_client.namespace("sibling")
+    with parent.build_process_template("Analyze", "1.0") as template:
+        template.finalize()
+    with parent.build_process_run("Mutable", "", "Analyze", "1.0") as builder:
+        pass
+    mutable = builder.process_run.assigned_resources["this_run"].resource
+    with parent.build_process_run("Active", "", "Analyze", "1.0") as builder:
+        builder.finalize()
+    active = builder.process_run.assigned_resources["this_run"].resource
+    q = child.query_maker().resources().include_run_resources()
+    assert [r.id for r in q.all()] == [active.id]
+    assert q.filter(id=mutable.id).count() == 0
+    assert sibling.query_maker().resources().include_run_resources().count() == 0
+    shown_mutable = parent.connection_state.backend.query(
+        ResourceSchema,
+        QuerySpec(include_mutable=True, include_run_resources=True),
+        namespace_path=parent.namespace_path,
+    )
+    assert {r.id for r in shown_mutable} == {mutable.id, active.id}
+
+
+def test_run_resource_flag_reaches_rest_query_and_count_bodies(rest_loopback_client):
+    import json
+
+    scoped = rest_loopback_client
+    with scoped.build_process_template("Analyze", "1.0"):
+        pass
+    with scoped.build_process_run("Run", "", "Analyze", "1.0") as builder:
+        builder.finalize()
+    http_client = scoped.connection_state.backend.reader._transport._client
+    bodies = []
+
+    def record(request):
+        if "/query" in request.url.path:
+            bodies.append(json.loads(request.content))
+
+    http_client.event_hooks["request"].append(record)
+    try:
+        q = scoped.query_maker().resources()
+        assert q.all() == []
+        assert q.count() == 0
+        assert len(q.include_run_resources().all()) == 1
+        assert q.include_run_resources().count() == 1
+    finally:
+        http_client.event_hooks["request"].remove(record)
+    assert len(bodies) == 4
+    assert all("include_run_resources" not in body["spec"] for body in bodies[:2])
+    assert all(body["spec"]["include_run_resources"] is True for body in bodies[2:])
 
 
 def test_process_run_pagination_and_filtering(db_session):
@@ -202,7 +324,7 @@ def test_query_relations_and_identity_are_local_remote_parity(read_client):
     assert loaded is partial
     assert loaded.template is direct_template
     assert run is not None
-    assert next(iter(run.assigned_resources.values())).resource is loaded
+    assert run.assigned_resources["plate"].resource is loaded
     assert repeated is loaded
 
     assert eager is loaded

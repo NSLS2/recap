@@ -210,6 +210,7 @@ class QuerySpec(BaseModel):
     parameter_filters: list[ParameterFilter] = PydanticField(default_factory=list)
     include_archived: bool = False
     include_mutable: bool = False
+    include_run_resources: bool = False
     local_metadata_filters: dict[str, Any] = PydanticField(default_factory=dict)
     effective_metadata_filters: dict[str, Any] = PydanticField(default_factory=dict)
     load_mode: LoadMode | None = None
@@ -574,10 +575,12 @@ class ResourceQuery(BaseQuery[ResourceSchema]):
         *,
         load: LoadMode = "none",
         on_unloaded: OnUnloadedPolicy | None = None,
+        include_run_resources: bool = False,
         **kwargs,
     ):
         load = _validate_load(load)
         self._load = load
+        self._include_run_resources = include_run_resources
         model = ResourceSchema
         super().__init__(
             backend,
@@ -602,12 +605,23 @@ class ResourceQuery(BaseQuery[ResourceSchema]):
             parent_resource_id=self._parent_resource_id,
             parameter_filters=list(self._parameter_filters),
             include_archived=self._include_archived,
+            include_run_resources=self._include_run_resources,
             local_metadata_filters=dict(self._local_metadata_filters),
             effective_metadata_filters=dict(self._effective_metadata_filters),
             on_unloaded=self._on_unloaded,
         )
         params.update(overrides)
         return self.__class__(**params)
+
+    @property
+    def _spec(self) -> QuerySpec:
+        return super()._spec.model_copy(
+            update={"include_run_resources": self._include_run_resources}
+        )
+
+    def include_run_resources(self) -> "ResourceQuery":
+        """Return clone including managed process-run resources."""
+        return self._clone(include_run_resources=True)
 
     def include(self, relation_names: str | Sequence[str]) -> "ResourceQuery":
         if self._load == "eager":

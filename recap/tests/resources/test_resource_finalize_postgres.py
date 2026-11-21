@@ -37,6 +37,7 @@ def test_overlapping_postgres_finalizations_do_not_deadlock():
                 text(f'''
                 CREATE TABLE "{schema}".resource (
                     id UUID PRIMARY KEY, parent_id UUID, namespace_id UUID NOT NULL,
+                    process_run_id UUID, resource_template_id UUID,
                     status VARCHAR NOT NULL, revision INTEGER NOT NULL,
                     modified_date TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )

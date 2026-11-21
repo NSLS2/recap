@@ -56,6 +56,7 @@ from recap.db.resource import (
     Resource,
     ResourceTemplate,
     ResourceType,
+    ensure_process_run_resource_template,
     finalizable_resource_ids,
     resource_aggregate_root_ids,
 )
@@ -69,7 +70,12 @@ from recap.dsl.drafts import (
 )
 from recap.exceptions import AuthorizationDenied
 from recap.lifecycle import LifecycleStatus, validate_transition
-from recap.run_resource import INPUT_RUNS_SLOT, PROCESS_RUN_RESOURCE_TYPE, THIS_RUN_SLOT
+from recap.run_resource import (
+    INPUT_RUNS_SLOT,
+    PROCESS_RUN_RESOURCE_TEMPLATE_ID,
+    PROCESS_RUN_RESOURCE_TYPE,
+    THIS_RUN_SLOT,
+)
 from recap.schemas.attribute import AttributeTemplateValidator
 from recap.schemas.namespace import NamespaceSchema
 from recap.schemas.process import (
@@ -342,6 +348,9 @@ class CommandService:
                 self._authorize_scope(
                     context, obj.namespace.path, scope, "set_lifecycle_status"
                 )
+                self._guard_lifecycle_resources(
+                    session, obj, target_status=target_status, depth=recursive_depth
+                )
                 fingerprint = command_fingerprint(
                     method="POST",
                     route_template="/api/v1/lifecycle/{object_type}/{object_id}",
@@ -435,6 +444,34 @@ class CommandService:
             raise
 
     @staticmethod
+    def _guard_lifecycle_resources(session, obj, *, target_status, depth):
+        CommandService._guard_managed_resource(obj)
+        if (
+            isinstance(obj, Resource)
+            and target_status is LifecycleStatus.ACTIVE
+            and depth != 0
+        ):
+            CommandService._guard_finalizable_resources(
+                session, finalizable_resource_ids(obj.id, obj.namespace_id, depth=depth)
+            )
+
+    @staticmethod
+    def _guard_finalizable_resources(session, ids):
+        table = Resource.__table__
+        managed = session.scalar(
+            select(table.c.id)
+            .where(
+                table.c.id.in_(ids),
+                table.c.process_run_id.is_not(None)
+                | (table.c.resource_template_id == PROCESS_RUN_RESOURCE_TEMPLATE_ID),
+            )
+            .limit(1)
+        )
+        if managed is not None:
+            message = "Process run resources are managed by RECAP"
+            raise CommandValidationError(message, public_message=message)
+
+    @staticmethod
     def _finalize_resource_tree(session, resource, *, expected_revision, depth):
         table = Resource.__table__
         postgres = session.get_bind().dialect.name == "postgresql"
@@ -466,6 +503,10 @@ class CommandService:
                 .order_by(table.c.id)
                 .with_for_update()
             ).all()
+        if depth != 0:
+            # Recheck the selected closure under the existing write locks; the
+            # pre-claim check also protects replay without widening traversal.
+            CommandService._guard_finalizable_resources(session, ids)
         session.execute(
             update(table)
             .where(table.c.id.in_(ids), table.c.status == LifecycleStatus.MUTABLE)
@@ -518,6 +559,7 @@ class CommandService:
                 template = session.get(ResourceTemplate, template_id)
                 if template is None:
                     raise CommandNotFoundError("Resource template not found")
+                self._guard_resource_template(template)
                 parent = session.get(Resource, parent_id) if parent_id else None
                 if parent_id and parent is None:
                     raise CommandNotFoundError("Parent resource not found")
@@ -525,6 +567,8 @@ class CommandService:
                     raise CommandValidationError(
                         "Parent resource belongs to another namespace"
                     )
+                if parent is not None:
+                    self._guard_managed_resource(parent)
                 idempotency = IdempotencyRepository(session)
                 decision = self._claim(
                     idempotency, context, fingerprint, lambda _id: None
@@ -622,6 +666,7 @@ class CommandService:
                     Scope.RESOURCE_WRITE,
                     "update_resource",
                 )
+                self._guard_managed_resource(resource)
                 idempotency = IdempotencyRepository(session)
                 decision = self._claim(
                     idempotency, context, fingerprint, lambda _id: None
@@ -738,6 +783,7 @@ class CommandService:
                     "copy_resource",
                     audit_denial=False,
                 )
+                self._guard_managed_resource(source, copying=True)
                 if source.parent_id is not None:
                     raise CommandValidationError(
                         "Source resource must be a resource graph root"
@@ -759,6 +805,8 @@ class CommandService:
                     raise CommandValidationError(
                         "Parent resource belongs to another namespace"
                     )
+                if parent is not None:
+                    self._guard_managed_resource(parent)
                 copy_name = options.name if options.name is not None else source.name
                 if (
                     parent is not None
@@ -816,9 +864,32 @@ class CommandService:
             raise
 
     @staticmethod
+    def _guard_managed_resource(resource, *, copying: bool = False) -> None:
+        if isinstance(resource, Resource) and (
+            resource.process_run_id is not None
+            or resource.resource_template_id == PROCESS_RUN_RESOURCE_TEMPLATE_ID
+        ):
+            message = (
+                "Process run resources cannot be copied"
+                if copying
+                else "Process run resources are managed by RECAP"
+            )
+            raise CommandValidationError(message, public_message=message)
+
+    @staticmethod
+    def _guard_resource_template(template: ResourceTemplate) -> None:
+        if template.id == PROCESS_RUN_RESOURCE_TEMPLATE_ID:
+            message = "Process run resources are managed by RECAP"
+            raise CommandValidationError(message, public_message=message)
+
+    @staticmethod
     def _clone_resource_tree(session, source, destination, *, parent=None):
         """Clone a tree inside the caller's transaction and return its ID map."""
         flat = CommandService._load_resource_tree(session, source)
+        for item in flat:
+            CommandService._guard_managed_resource(item, copying=True)
+        if parent is not None:
+            CommandService._guard_managed_resource(parent)
         children = {}
         for item in flat:
             if item.parent_id is not None:
@@ -875,6 +946,7 @@ class CommandService:
 
     @staticmethod
     def _apply_resource_children(session, parent, children, context):
+        CommandService._guard_managed_resource(parent)
         for draft in children:
             if draft.name in parent.children:
                 raise CommandConflictError(
@@ -883,6 +955,7 @@ class CommandService:
             template = session.get(ResourceTemplate, draft.template_id)
             if template is None:
                 raise CommandNotFoundError("Resource template not found")
+            CommandService._guard_resource_template(template)
             with session.no_autoflush:
                 child = Resource(
                     id=draft.id,
@@ -904,10 +977,12 @@ class CommandService:
                         Scope.RESOURCE_READ,
                         "copy_resource",
                     )
+                    CommandService._guard_managed_resource(source, copying=True)
                     child.copied_from = source
 
                     def copy_descendants(original, target):
                         for item in original.children.values():
+                            CommandService._guard_managed_resource(item, copying=True)
                             copied = Resource(
                                 id=uuid4(),
                                 name=item.name,
@@ -1547,6 +1622,7 @@ class CommandService:
                     step.children = []
                 session.add(run)
                 session.flush()
+                self._emit_run_resource(session, run)
                 if draft.assignments or draft.steps or draft.child_steps:
                     prepare_run_links(
                         session, run, template_slots=bool(draft.assignments)
@@ -1838,6 +1914,7 @@ class CommandService:
                     replay_assignments = {
                         slot.name: tuple(row.resource_id for row in rows)
                         for slot, rows in source.assignments.items()
+                        if slot.name != THIS_RUN_SLOT
                     }
                     replay_assignments.update(options.changes.assignments or {})
                     self._authorize_replay_assignments(
@@ -1866,11 +1943,16 @@ class CommandService:
                 )
                 session.add(copied)
                 session.flush()
+                self._emit_run_resource(session, copied)
                 assignments = {
                     slot.name: tuple(row.resource_id for row in rows)
                     for slot, rows in source.assignments.items()
+                    if slot.name != THIS_RUN_SLOT
                 }
                 assignments.update(changes.assignments or {})
+                if THIS_RUN_SLOT in changes.copy_assignments:
+                    message = "Slot 'this_run' is managed by RECAP"
+                    raise CommandValidationError(message, public_message=message)
                 unknown_copies = (
                     set(changes.copy_assignments) - (changes.assignments or {}).keys()
                 )
@@ -2028,6 +2110,27 @@ class CommandService:
             )
             raise
 
+    @staticmethod
+    def _emit_run_resource(session, run: ProcessRun) -> Resource:
+        """Create and bind the run's own managed output inside its transaction."""
+        template = ensure_process_run_resource_template(session, run.namespace)
+        prepare_graph_rows(session, [template], ResourceTemplateSchema, {"types"})
+        resource = Resource(
+            id=uuid4(),
+            name=run.name,
+            namespace=run.namespace,
+            template=template,
+            process_run_id=run.id,
+            _init_children=False,
+        )
+        session.add(resource)
+        slot = next(
+            slot for slot in run.template.resource_slots if slot.name == THIS_RUN_SLOT
+        )
+        with session.no_autoflush:
+            run.assign(slot, resource)
+        return resource
+
     create_resource = _model_result_adapter(_create_resource, ResourceSchema)
     update_resource = _model_result_adapter(_update_resource, ResourceSchema)
     copy_resource = _model_result_adapter(_copy_resource, ResourceSchema)
@@ -2097,6 +2200,9 @@ class CommandService:
             slot = step.template.resource_slots.get(role)
             if slot is None:
                 raise CommandValidationError(f"Unknown step resource role {role!r}")
+            if slot.name == THIS_RUN_SLOT:
+                message = "Slot 'this_run' is managed by RECAP"
+                raise CommandValidationError(message, public_message=message)
             if not resource_ids:
                 message = f"Slot {slot.name!r} requires at least one resource"
                 raise CommandValidationError(message, public_message=message)
@@ -2194,6 +2300,9 @@ class CommandService:
     def _apply_run_assignments(  # noqa: C901
         session, run, assignments, context, copy_assignments=()
     ):
+        if THIS_RUN_SLOT in assignments or THIS_RUN_SLOT in copy_assignments:
+            message = "Slot 'this_run' is managed by RECAP"
+            raise CommandValidationError(message, public_message=message)
         unknown = set(copy_assignments) - assignments.keys()
         if unknown:
             message = (
@@ -2235,6 +2344,8 @@ class CommandService:
                     Scope.RESOURCE_READ,
                     "create_process_run",
                 )
+                if slot_name in copy_assignments:
+                    CommandService._guard_managed_resource(resource, copying=True)
                 if not is_namespace_ancestor(
                     resource.namespace.path, run.namespace.path
                 ):

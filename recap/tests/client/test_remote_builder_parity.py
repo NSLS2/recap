@@ -15,6 +15,7 @@ from recap.adapter.rest import RESTAdapter
 from recap.client import RecapClient
 from recap.client.backend import ClientBackend
 from recap.commands.context import build_local_command_context
+from recap.commands.errors import CommandValidationError
 from recap.commands.models import (
     CopyProcessRun,
     CopyResource,
@@ -41,6 +42,8 @@ from recap.exceptions import (
     RecapNotFoundError,
     RecapValidationError,
 )
+from recap.lifecycle import LifecycleStatus
+from recap.run_resource import PROCESS_RUN_RESOURCE_TEMPLATE_ID
 from recap.schemas.namespace import NamespaceContext
 from recap.schemas.process import (
     ProcessRunCopyChanges,
@@ -49,6 +52,7 @@ from recap.schemas.process import (
     ProcessTemplateSchema,
 )
 from recap.schemas.resource import (
+    ResourceChildDraft,
     ResourceCopyOptions,
     ResourceSchema,
     ResourceTemplateSchema,
@@ -68,6 +72,900 @@ def seed_command_namespace(client):
     client.create_namespace("beamline/amx")
     scoped = client.namespace("beamline/amx")
     return scoped
+
+
+def _seed_empty_run(scoped, name="Run 1"):
+    with scoped.build_process_template("Analyze", "1.0", on_existing="silent"):
+        pass
+    with scoped.build_process_run(name, "", "Analyze", "1.0") as builder:
+        pass
+    return builder.process_run
+
+
+@pytest.mark.parametrize("lifecycle_command", [False, True])
+def test_every_run_has_a_managed_run_resource(command_client, lifecycle_command):
+    scoped = seed_command_namespace(command_client)
+    run = _seed_empty_run(scoped)
+    own = run.assigned_resources["this_run"].resource
+    assert own.process_run_id == run.id
+    assert own.name == run.name
+    assert own.namespace_id == run.namespace_id
+    assert own.status is LifecycleStatus.MUTABLE
+    assert own.copied_from_id is None
+    assert set(run.assigned_resources) == {"this_run"}
+    writer = scoped.connection_state.backend.writer
+    for status in ["ACTIVE", "ARCHIVED"]:
+        command = (
+            SetLifecycleStatus(
+                object_type="process_run",
+                object_id=run.id,
+                expected_revision=run.revision,
+                status=status,
+            )
+            if lifecycle_command
+            else UpdateProcessRun(
+                process_run_id=run.id,
+                expected_revision=run.revision,
+                status=status,
+            )
+        )
+        run = writer.execute(command, build_local_command_context())
+        assert run.assigned_resources["this_run"].resource.id == own.id
+        assert (
+            run.assigned_resources["this_run"].resource.status is LifecycleStatus.ACTIVE
+        )
+    with pytest.raises(RecapNotFoundError):
+        scoped.build_resource(resource_id=own.id)
+
+
+@pytest.mark.parametrize("operation", ["create", "copy"])
+def test_run_resource_replay_emits_only_one_own_resource(command_client, operation):
+    scoped = seed_command_namespace(command_client)
+    writer = scoped.connection_state.backend.writer
+    source = _seed_empty_run(scoped, "Source")
+    template = scoped.build_process_template(
+        "Analyze", "1.0", on_existing="silent"
+    ).template
+    command = (
+        CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(name="New", description="", template_id=template.id),
+        )
+        if operation == "create"
+        else CopyProcessRun(
+            source_process_run_id=source.id,
+            destination_namespace_path=scoped.namespace_path,
+        )
+    )
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    original = writer.execute(command, context)
+    own = original.assigned_resources["this_run"].resource
+    assert own.process_run_id == original.id
+    assert own.id != source.assigned_resources["this_run"].resource.id
+    snapshot = original.model_dump(mode="json")
+    writer.execute(
+        UpdateProcessRun(
+            process_run_id=original.id,
+            expected_revision=original.revision,
+            description="later",
+        ),
+        build_local_command_context(),
+    )
+    assert writer.execute(command, context).model_dump(mode="json") == snapshot
+    assert (
+        scoped.connection_state.backend.count(
+            ResourceSchema,
+            QuerySpec(include_mutable=True, include_run_resources=True),
+            namespace_path=scoped.namespace_path,
+        )
+        == 2
+    )
+
+
+def test_copy_run_resource_preserves_input_runs_references(command_client):
+    scoped = seed_command_namespace(command_client)
+    looked_up = _seed_empty_run(scoped, "Input")
+    input_resource = looked_up.assigned_resources["this_run"].resource
+    with scoped.build_process_run(process_run_id=looked_up.id) as builder:
+        builder.finalize()
+    with scoped.build_process_run("Analysis", "", "Analyze", "1.0") as builder:
+        builder.assign_resource("input_runs", input_resource)
+        assert builder.changes().fields["assignments"] == {
+            "input_runs": (input_resource.id,)
+        }
+        builder.finalize()
+    source = builder.process_run
+    with scoped.build_process_run(process_run_id=source.id) as builder:
+        builder.description = "copy"
+    copied = builder.process_run
+    assert copied.id != source.id
+    own = copied.assigned_resources["this_run"].resource
+    assert own.id != source.assigned_resources["this_run"].resource.id
+    assert own.process_run_id == copied.id
+    assert own.status is LifecycleStatus.MUTABLE
+    assert [a.resource.id for a in copied.assigned_resources["input_runs"]] == [
+        input_resource.id
+    ]
+    assert (
+        scoped.connection_state.backend.count(
+            ResourceSchema,
+            QuerySpec(include_mutable=True, include_run_resources=True),
+            namespace_path=scoped.namespace_path,
+        )
+        == 3
+    )
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "copy"])
+@pytest.mark.parametrize("copy", [False, True])
+def test_this_run_slot_cannot_be_assigned(command_client, operation, copy):
+    scoped = seed_command_namespace(command_client)
+    source = _seed_empty_run(scoped)
+    own = source.assigned_resources["this_run"].resource
+    assignments = {"this_run": (own.id,)}
+    copies = ("this_run",) if copy else ()
+    command = (
+        CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(
+                name="Bad",
+                description="",
+                template_id=source.template.id,
+                assignments=assignments,
+                copy_assignments=copies,
+            ),
+        )
+        if operation == "create"
+        else UpdateProcessRun(
+            process_run_id=source.id,
+            expected_revision=source.revision,
+            assignments=assignments,
+            copy_assignments=copies,
+        )
+        if operation == "update"
+        else CopyProcessRun(
+            source_process_run_id=source.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ProcessRunCopyOptions(
+                changes=ProcessRunCopyChanges(
+                    assignments=assignments, copy_assignments=copies
+                )
+            ),
+        )
+    )
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            command, build_local_command_context()
+        )
+    assert error.value.message == "Slot 'this_run' is managed by RECAP"
+    if isinstance(error.value, CommandValidationError):
+        assert error.value.public_message == error.value.message
+
+
+def test_this_run_copy_flag_cannot_target_a_carried_assignment(command_client):
+    scoped = seed_command_namespace(command_client)
+    run = _seed_empty_run(scoped)
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            CopyProcessRun(
+                source_process_run_id=run.id,
+                destination_namespace_path=scoped.namespace_path,
+                options=ProcessRunCopyOptions(
+                    changes=ProcessRunCopyChanges(copy_assignments=("this_run",))
+                ),
+            ),
+            build_local_command_context(),
+        )
+    assert error.value.message == "Slot 'this_run' is managed by RECAP"
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "copy"])
+def test_run_resource_copy_assignments_are_forbidden_even_when_local(
+    command_client, operation
+):
+    scoped = seed_command_namespace(command_client)
+    source = _seed_empty_run(scoped)
+    own = source.assigned_resources["this_run"].resource
+    assignments = {"input_runs": (own.id,)}
+    command = (
+        CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(
+                name="Bad",
+                description="",
+                template_id=source.template.id,
+                assignments=assignments,
+                copy_assignments=("input_runs",),
+            ),
+        )
+        if operation == "create"
+        else UpdateProcessRun(
+            process_run_id=source.id,
+            expected_revision=source.revision,
+            assignments=assignments,
+            copy_assignments=("input_runs",),
+        )
+        if operation == "update"
+        else CopyProcessRun(
+            source_process_run_id=source.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ProcessRunCopyOptions(
+                changes=ProcessRunCopyChanges(
+                    assignments=assignments, copy_assignments=("input_runs",)
+                )
+            ),
+        )
+    )
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            command, build_local_command_context()
+        )
+    assert error.value.message == "Process run resources cannot be copied"
+    if isinstance(error.value, CommandValidationError):
+        assert error.value.public_message == error.value.message
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "update",
+        "in_place",
+        "children",
+        "finalize",
+        "archive",
+        "copy",
+        "create",
+        "parent_create",
+        "parent_copy",
+        "child_create",
+        "child_copy",
+    ],
+)
+def test_managed_run_resource_public_commands_are_guarded(
+    command_client, active, operation
+):
+    scoped = seed_command_namespace(command_client)
+    run = _seed_empty_run(scoped)
+    if active:
+        with scoped.build_process_run(process_run_id=run.id) as builder:
+            builder.finalize()
+        run = builder.process_run
+    own = run.assigned_resources["this_run"].resource
+    with scoped.build_resource_template(
+        name="Ordinary", type_names=["thing"]
+    ) as template:
+        pass
+    ordinary = scoped.create_resource("ordinary", "Ordinary")
+    child = ResourceChildDraft(
+        id=uuid4(), name="child", template_id=template.template.id
+    )
+    commands = {
+        "update": UpdateResource(
+            resource_id=own.id, expected_revision=own.revision, name="bad"
+        ),
+        "in_place": UpdateResource(
+            resource_id=own.id,
+            expected_revision=own.revision,
+            name="bad",
+            in_place=True,
+        ),
+        "children": UpdateResource(
+            resource_id=own.id, expected_revision=own.revision, children=(child,)
+        ),
+        "finalize": SetLifecycleStatus(
+            object_type="resource",
+            object_id=own.id,
+            expected_revision=own.revision,
+            status="ACTIVE",
+            recursive_depth=None,
+        ),
+        "archive": SetLifecycleStatus(
+            object_type="resource",
+            object_id=own.id,
+            expected_revision=own.revision,
+            status="ARCHIVED",
+        ),
+        "copy": CopyResource(
+            source_resource_id=own.id, destination_namespace_path=scoped.namespace_path
+        ),
+        "create": CreateResource(
+            namespace_path=scoped.namespace_path,
+            name="bad",
+            template_id=PROCESS_RUN_RESOURCE_TEMPLATE_ID,
+        ),
+        "parent_create": CreateResource(
+            namespace_path=scoped.namespace_path,
+            name="bad",
+            template_id=template.template.id,
+            parent_id=own.id,
+        ),
+        "parent_copy": CopyResource(
+            source_resource_id=ordinary.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ResourceCopyOptions(parent_id=own.id),
+        ),
+        "child_create": UpdateResource(
+            resource_id=ordinary.id,
+            expected_revision=ordinary.revision,
+            children=(
+                child.model_copy(
+                    update={"template_id": PROCESS_RUN_RESOURCE_TEMPLATE_ID}
+                ),
+            ),
+        ),
+        "child_copy": UpdateResource(
+            resource_id=ordinary.id,
+            expected_revision=ordinary.revision,
+            children=(child.model_copy(update={"source_id": own.id}),),
+        ),
+    }
+    message = (
+        "Process run resources cannot be copied"
+        if operation in {"copy", "child_copy"}
+        else "Process run resources are managed by RECAP"
+    )
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            commands[operation], build_local_command_context()
+        )
+    assert error.value.message == message
+    if isinstance(error.value, CommandValidationError):
+        assert error.value.public_message == message
+    reloaded = scoped.build_process_run(process_run_id=run.id).process_run
+    assert reloaded.assigned_resources["this_run"].resource.id == own.id
+    assert reloaded.assigned_resources["this_run"].resource.revision == own.revision
+    assert reloaded.assigned_resources["this_run"].resource.name == "Run 1"
+
+
+@pytest.mark.parametrize("operation", ["add_child", "update_child", "copy_child"])
+def test_this_run_step_role_cannot_be_publicly_assigned(command_client, operation):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1.0") as builder:
+        builder.add_step("Reason").bind_slot("result", "this_run").close_step()
+    with scoped.build_process_run("Run", "", "Analyze", "1.0") as builder:
+        pass
+    run = builder.process_run
+    own = run.assigned_resources["this_run"].resource
+    parent = run.steps["Reason"]
+    assert parent.resources["result"].id == own.id
+    writer = scoped.connection_state.backend.writer
+    child = ChildStepDraft(
+        id=uuid4(), parent_id=parent.id, template_id=parent.template.id, name="child"
+    )
+    if operation == "add_child":
+        command = UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            child_steps=(
+                child.model_copy(update={"resources": {"result": (own.id,)}}),
+            ),
+        )
+    else:
+        run = writer.execute(
+            UpdateProcessRun(
+                process_run_id=run.id,
+                expected_revision=run.revision,
+                child_steps=(child,),
+            ),
+            build_local_command_context(),
+        )
+        steps = {str(child.id): {"resources": {"result": (own.id,)}, "parameters": {}}}
+        command = (
+            UpdateProcessRun(
+                process_run_id=run.id, expected_revision=run.revision, steps=steps
+            )
+            if operation == "update_child"
+            else CopyProcessRun(
+                source_process_run_id=run.id,
+                destination_namespace_path=scoped.namespace_path,
+                options=ProcessRunCopyOptions(
+                    changes=ProcessRunCopyChanges(steps=steps)
+                ),
+            )
+        )
+    with pytest.raises(RecapValidationError) as error:
+        writer.execute(command, build_local_command_context())
+    assert error.value.message == "Slot 'this_run' is managed by RECAP"
+
+
+def test_copy_run_resource_bound_steps_inherit_new_own_resource(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1.0") as builder:
+        builder.add_step("Reason").bind_slot("result", "this_run").close_step()
+    with scoped.build_process_run("Run", "", "Analyze", "1.0") as builder:
+        pass
+    run = builder.process_run
+    writer = scoped.connection_state.backend.writer
+    parent = run.steps["Reason"]
+    run = writer.execute(
+        UpdateProcessRun(
+            process_run_id=run.id,
+            expected_revision=run.revision,
+            child_steps=(
+                ChildStepDraft(
+                    id=uuid4(),
+                    parent_id=parent.id,
+                    template_id=parent.template.id,
+                    name="child",
+                ),
+            ),
+        ),
+        build_local_command_context(),
+    )
+    command = CopyProcessRun(
+        source_process_run_id=run.id, destination_namespace_path=scoped.namespace_path
+    )
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    copied = writer.execute(command, context)
+    own = copied.assigned_resources["this_run"].resource
+    assert own.process_run_id == copied.id
+    assert copied.steps["Reason"].resources["result"].id == own.id
+    assert copied.steps["Reason"]["child"].resources["result"].id == own.id
+    assert writer.execute(command, context).model_dump(
+        mode="json"
+    ) == copied.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "operation", ["update", "copy", "finalize", "archive", "parent_create"]
+)
+def test_system_template_resources_without_run_metadata_are_guarded(
+    read_client, read_client_pair, operation
+):
+    from sqlalchemy import select
+
+    from recap.db.namespace import Namespace
+    from recap.db.resource import Resource, ensure_process_run_resource_template
+
+    local, _ = read_client_pair
+    with local.connection_state.backend.reader._session_factory.begin() as session:
+        namespace = session.scalar(
+            select(Namespace).where(Namespace.path == local.namespace_path)
+        )
+        template = ensure_process_run_resource_template(session, namespace)
+        legacy = Resource(
+            id=uuid4(),
+            name="Legacy run resource",
+            namespace=namespace,
+            template=template,
+        )
+        session.add(legacy)
+        session.flush()
+        legacy_id, revision = legacy.id, legacy.revision
+        assert legacy.process_run_id is None
+    ordinary_template = (
+        read_client.query_maker()
+        .resource_templates()
+        .filter(name="Parity plate")
+        .first()
+    )
+    commands = {
+        "update": UpdateResource(
+            resource_id=legacy_id, expected_revision=revision, name="bad", in_place=True
+        ),
+        "copy": CopyResource(
+            source_resource_id=legacy_id,
+            destination_namespace_path=read_client.namespace_path,
+        ),
+        "finalize": SetLifecycleStatus(
+            object_type="resource",
+            object_id=legacy_id,
+            expected_revision=revision,
+            status="ACTIVE",
+        ),
+        "archive": SetLifecycleStatus(
+            object_type="resource",
+            object_id=legacy_id,
+            expected_revision=revision,
+            status="ARCHIVED",
+        ),
+        "parent_create": CreateResource(
+            namespace_path=read_client.namespace_path,
+            name="bad",
+            template_id=ordinary_template.id,
+            parent_id=legacy_id,
+        ),
+    }
+    with pytest.raises(RecapValidationError) as error:
+        read_client.connection_state.backend.writer.execute(
+            commands[operation], build_local_command_context()
+        )
+    assert error.value.message == (
+        "Process run resources cannot be copied"
+        if operation == "copy"
+        else "Process run resources are managed by RECAP"
+    )
+
+
+def _seed_managed_finalization_tree(
+    local,
+    *,
+    child_depth=1,
+    root_status=LifecycleStatus.MUTABLE,
+    child_status=LifecycleStatus.MUTABLE,
+    branch_status=LifecycleStatus.MUTABLE,
+    foreign_child=False,
+    managed_by="template",
+):
+    from sqlalchemy import select
+
+    from recap.db.namespace import Namespace
+    from recap.db.process import ProcessRun, ProcessTemplate
+    from recap.db.resource import (
+        Resource,
+        ResourceTemplate,
+        ensure_process_run_resource_template,
+    )
+
+    factory = local.connection_state.backend.reader._session_factory
+    with factory.begin() as session, session.no_autoflush:
+        namespace = session.scalar(
+            select(Namespace).where(Namespace.path == local.namespace_path)
+        )
+        ordinary_template = ResourceTemplate(
+            id=uuid4(),
+            name=f"Finalization node {uuid4()}",
+            namespace=namespace,
+        )
+        session.add(ordinary_template)
+        system_template = ensure_process_run_resource_template(session, namespace)
+        root = Resource(
+            id=uuid4(),
+            name="ordinary root",
+            namespace=namespace,
+            template=ordinary_template,
+            status=root_status,
+            _init_children=False,
+        )
+        sibling = Resource(
+            id=uuid4(),
+            name="ordinary sibling",
+            namespace=namespace,
+            template=ordinary_template,
+            parent=root,
+            _init_children=False,
+        )
+        session.add_all([root, sibling])
+        parent = root
+        if child_depth == 2:
+            parent = Resource(
+                id=uuid4(),
+                name="ordinary branch",
+                namespace=namespace,
+                template=ordinary_template,
+                parent=root,
+                status=branch_status,
+                _init_children=False,
+            )
+            session.add(parent)
+        child_namespace = namespace
+        if foreign_child:
+            child_namespace = Namespace(
+                path=f"{namespace.path}/foreign", parent_id=namespace.id
+            )
+            session.add(child_namespace)
+        owner_id = None
+        if managed_by == "owner":
+            process_template = session.scalar(
+                select(ProcessTemplate).where(
+                    ProcessTemplate.namespace_id == namespace.id
+                )
+            )
+            owner = ProcessRun(
+                id=uuid4(),
+                name=f"Legacy owner {uuid4()}",
+                description="",
+                namespace=namespace,
+                template=process_template,
+            )
+            session.add(owner)
+            owner_id = owner.id
+        child = Resource(
+            id=uuid4(),
+            name="legacy managed child",
+            namespace=child_namespace,
+            template=system_template if managed_by == "template" else ordinary_template,
+            parent=parent,
+            process_run_id=owner_id,
+            status=child_status,
+            _init_children=False,
+        )
+        session.add(child)
+        session.flush()
+        assert (
+            child.process_run_id is None
+            if managed_by == "template"
+            else child.process_run_id == owner_id
+        )
+        return root.id, child.id, parent.id, sibling.id, ordinary_template.id
+
+
+def _finalization_row_states(local, ids):
+    from sqlalchemy import select
+
+    from recap.db.resource import Resource
+
+    with local.connection_state.backend.reader._session_factory() as session:
+        return {
+            row.id: (row.status, row.revision)
+            for row in session.execute(
+                select(Resource.id, Resource.status, Resource.revision).where(
+                    Resource.id.in_(ids)
+                )
+            )
+        }
+
+
+@pytest.mark.parametrize(("depth", "child_depth"), [(1, 1), (2, 2), (None, 2)])
+@pytest.mark.parametrize("managed_by", ["template", "owner"])
+@pytest.mark.parametrize(
+    "root_status", [LifecycleStatus.MUTABLE, LifecycleStatus.ACTIVE]
+)
+def test_recursive_finalization_rejects_selected_managed_child(
+    read_client,
+    read_client_pair,
+    depth,
+    child_depth,
+    managed_by,
+    root_status,
+):
+    local, _ = read_client_pair
+    root_id, child_id, branch_id, sibling_id, _ = _seed_managed_finalization_tree(
+        local, managed_by=managed_by, root_status=root_status, child_depth=child_depth
+    )
+    ids = {root_id, child_id, branch_id, sibling_id}
+    before = _finalization_row_states(local, ids)
+    command = SetLifecycleStatus(
+        object_type="resource",
+        object_id=root_id,
+        expected_revision=1,
+        status="ACTIVE",
+        recursive_depth=depth,
+    )
+    with pytest.raises(RecapValidationError) as error:
+        read_client.connection_state.backend.writer.execute(
+            command, build_local_command_context()
+        )
+    assert error.value.message == "Process run resources are managed by RECAP"
+    if isinstance(error.value, CommandValidationError):
+        assert error.value.public_message == error.value.message
+    assert _finalization_row_states(local, ids) == before
+
+
+def test_locked_recursive_finalization_rechecks_managed_child(read_client_pair):
+    from recap.commands.service import CommandService
+    from recap.db.resource import Resource
+
+    local, _ = read_client_pair
+    root_id, child_id, branch_id, sibling_id, _ = _seed_managed_finalization_tree(local)
+    ids = {root_id, child_id, branch_id, sibling_id}
+    before = _finalization_row_states(local, ids)
+    with (
+        pytest.raises(CommandValidationError) as error,
+        local.connection_state.backend.reader._session_factory.begin() as session,
+    ):
+        CommandService._finalize_resource_tree(
+            session, session.get(Resource, root_id), expected_revision=1, depth=None
+        )
+    assert error.value.public_message == "Process run resources are managed by RECAP"
+    assert _finalization_row_states(local, ids) == before
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "depth_zero",
+        "out_of_depth",
+        "archived_child",
+        "archived_branch",
+        "foreign_child",
+        "archived_root",
+    ],
+)
+def test_recursive_finalization_preserves_managed_child_pruning(
+    read_client, read_client_pair, scenario
+):
+    local, _ = read_client_pair
+    root_id, child_id, branch_id, sibling_id, _ = _seed_managed_finalization_tree(
+        local,
+        child_depth=2 if scenario in {"out_of_depth", "archived_branch"} else 1,
+        root_status=LifecycleStatus.ARCHIVED
+        if scenario == "archived_root"
+        else LifecycleStatus.MUTABLE,
+        child_status=LifecycleStatus.ARCHIVED
+        if scenario == "archived_child"
+        else LifecycleStatus.MUTABLE,
+        branch_status=LifecycleStatus.ARCHIVED
+        if scenario == "archived_branch"
+        else LifecycleStatus.MUTABLE,
+        foreign_child=scenario == "foreign_child",
+    )
+    ids = {root_id, child_id, branch_id, sibling_id}
+    before = _finalization_row_states(local, ids)
+    command = SetLifecycleStatus(
+        object_type="resource",
+        object_id=root_id,
+        expected_revision=1,
+        status="ACTIVE",
+        recursive_depth=0
+        if scenario == "depth_zero"
+        else 1
+        if scenario == "out_of_depth"
+        else None,
+    )
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    writer = read_client.connection_state.backend.writer
+    first = writer.execute(command, context)
+    assert writer.execute(command, context).model_dump(mode="json") == first.model_dump(
+        mode="json"
+    )
+    after = _finalization_row_states(local, ids)
+    assert after[child_id] == before[child_id]
+    if scenario == "archived_root":
+        assert after == before
+    else:
+        assert after[root_id] == (LifecycleStatus.ACTIVE, 2)
+        assert after[sibling_id] == (
+            (LifecycleStatus.MUTABLE, 1)
+            if scenario == "depth_zero"
+            else (LifecycleStatus.ACTIVE, 2)
+        )
+        if scenario == "archived_branch":
+            assert after[branch_id] == before[branch_id]
+
+
+@pytest.mark.parametrize(
+    "child_status", [LifecycleStatus.MUTABLE, LifecycleStatus.ACTIVE]
+)
+def test_recursive_finalization_replay_revalidates_managed_child(
+    read_client, read_client_pair, child_status
+):
+    from sqlalchemy import select
+
+    from recap.commands.idempotency import command_fingerprint
+    from recap.commands.service import CommandService, _RecursiveLifecycleFingerprint
+    from recap.db.idempotency import IdempotencyRecord
+    from recap.db.resource import Resource
+
+    local, _ = read_client_pair
+    root_id, child_id, branch_id, sibling_id, template_id = (
+        _seed_managed_finalization_tree(local, child_status=child_status)
+    )
+    factory = local.connection_state.backend.reader._session_factory
+    with factory.begin() as session:
+        root = session.get(Resource, root_id)
+        safe = Resource(
+            id=uuid4(),
+            name="safe replay actor seed",
+            namespace=root.namespace,
+            template=session.get(type(root.template), template_id),
+            _init_children=False,
+        )
+        session.add(safe)
+        session.flush()
+        safe_id = safe.id
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    writer = read_client.connection_state.backend.writer
+    writer.execute(
+        SetLifecycleStatus(
+            object_type="resource",
+            object_id=safe_id,
+            expected_revision=1,
+            status="ACTIVE",
+            recursive_depth=None,
+        ),
+        context,
+    )
+    command = SetLifecycleStatus(
+        object_type="resource",
+        object_id=root_id,
+        expected_revision=1,
+        status="ACTIVE",
+        recursive_depth=None,
+    )
+    with factory.begin() as session:
+        record = session.scalar(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.idempotency_key == context.idempotency_key
+            )
+        )
+        # Seed a historical snapshot using the actual transport's actor/key.
+        record.fingerprint = command_fingerprint(
+            method="POST",
+            route_template="/api/v1/lifecycle/{object_type}/{object_id}",
+            namespace_path=None,
+            source_id=root_id,
+            body=_RecursiveLifecycleFingerprint(
+                object_type="resource",
+                status="ACTIVE",
+                expected_revision=1,
+                recursive_depth=None,
+            ),
+        )
+        record.target_id = str(root_id)
+        record.response_json = CommandService._snapshot(
+            CommandService._graph_result(session.get(Resource, root_id), ResourceSchema)
+        )
+    ids = {root_id, child_id, branch_id, sibling_id}
+    before = _finalization_row_states(local, ids)
+    with pytest.raises(RecapValidationError) as error:
+        writer.execute(command, context)
+    assert error.value.message == "Process run resources are managed by RECAP"
+    assert _finalization_row_states(local, ids) == before
+
+
+def test_copy_run_resource_to_sibling_keeps_input_references_on_replay(command_client):
+    command_client.create_namespace("parent")
+    command_client.create_namespace("parent/left")
+    command_client.create_namespace("parent/right")
+    parent = command_client.namespace("parent")
+    with parent.build_process_template("Analyze", "1.0") as builder:
+        builder.finalize()
+    with parent.build_process_run("Input", "", "Analyze", "1.0") as builder:
+        builder.finalize()
+    input_resource = builder.process_run.assigned_resources["this_run"].resource
+    left = command_client.namespace("parent/left")
+    with left.build_process_run("Source", "", "Analyze", "1.0") as builder:
+        builder.assign_resource("input_runs", input_resource)
+        builder.finalize()
+    source = builder.process_run
+    right = command_client.namespace("parent/right")
+    writer = right.connection_state.backend.writer
+    command = CopyProcessRun(
+        source_process_run_id=source.id, destination_namespace_path=right.namespace_path
+    )
+    context = build_local_command_context(idempotency_key=str(uuid4()))
+    copied = writer.execute(command, context)
+    own = copied.assigned_resources["this_run"].resource
+    assert own.namespace_id == right.namespace_context.id
+    assert own.process_run_id == copied.id
+    assert own.id != source.assigned_resources["this_run"].resource.id
+    assert [a.resource.id for a in copied.assigned_resources["input_runs"]] == [
+        input_resource.id
+    ]
+    snapshot = copied.model_dump(mode="json")
+    writer.execute(
+        UpdateProcessRun(
+            process_run_id=copied.id,
+            expected_revision=copied.revision,
+            description="later",
+        ),
+        build_local_command_context(),
+    )
+    assert writer.execute(command, context).model_dump(mode="json") == snapshot
+
+
+def test_copy_run_resource_replay_does_not_validate_source_this_run(client):
+    from dataclasses import replace
+
+    from recap.authorization.policy import UnrestrictedNamespacePolicy
+    from recap.authorization.scopes import Scope
+    from recap.client.permissions import DenialCode, PermissionDecision
+
+    class NoResourceReads(UnrestrictedNamespacePolicy):
+        def authorize(self, actor, scope, namespace_path):
+            if scope is Scope.RESOURCE_READ:
+                return PermissionDecision(
+                    allowed=False, denial_code=DenialCode.INSUFFICIENT_SCOPE
+                )
+            return super().authorize(actor, scope, namespace_path)
+
+    source = _seed_empty_run(client)
+    command = CopyProcessRun(
+        source_process_run_id=source.id,
+        destination_namespace_path=client.namespace_path,
+    )
+    context = replace(
+        build_local_command_context(idempotency_key=str(uuid4())),
+        policy=NoResourceReads(),
+    )
+    writer = client.connection_state.backend.writer
+    copied = writer.execute(command, context)
+    assert copied.assigned_resources["this_run"].resource.process_run_id == copied.id
+    assert writer.execute(command, context).model_dump(
+        mode="json"
+    ) == copied.model_dump(mode="json")
 
 
 def _assert_built_in_slots(template, ordinary_names=()):

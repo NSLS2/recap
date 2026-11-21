@@ -12,6 +12,7 @@ from recap.commands.context import build_local_command_context
 from recap.commands.errors import CommandConflictError, CommandValidationError
 from recap.commands.models import (
     CreateProcessRun,
+    CreateProcessTemplate,
     CreateResource,
     SetLifecycleStatus,
     UpdateProcessRun,
@@ -21,7 +22,13 @@ from recap.commands.service import CommandService
 from recap.db.idempotency import IdempotencyRecord
 from recap.db.process import ProcessRun
 from recap.db.resource import Resource
-from recap.dsl.drafts import ProcessRunDraft
+from recap.dsl.drafts import (
+    AttributeDraft,
+    AttributeGroupDraft,
+    ProcessRunDraft,
+    ProcessTemplateDraft,
+    StepTemplateDraft,
+)
 from recap.schemas.process import ProcessRunSchema
 from recap.schemas.resource import ResourceSchema
 from recap.tests.helpers.entity_fixtures import (
@@ -121,13 +128,36 @@ def test_all_service_entry_points_persist_flat_snapshots(db_session, entry):
 
 def test_process_run_direct_execution_and_replay_use_flat_snapshots(db_session):
     seeded = _seed_run_with_resource_chain(db_session, name="command-run", depth=2)
-    path, template_id = seeded.namespace.path, seeded.process_template_id
+    path = seeded.namespace.path
     service = CommandService(sessionmaker(bind=db_session.get_bind()))
+    template = service.execute(
+        CreateProcessTemplate(
+            namespace_path=path,
+            draft=ProcessTemplateDraft(
+                name="Template-direct-command-run",
+                version="1.0",
+                steps=(
+                    StepTemplateDraft(
+                        name="Step-command-run",
+                        parameter_groups=(
+                            AttributeGroupDraft(
+                                name="Parameters-command-run",
+                                attributes=(
+                                    AttributeDraft(name="dwell", type="int", default=1),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        build_local_command_context(),
+    )
     context = replace(build_local_command_context(), idempotency_key=str(uuid4()))
     command = CreateProcessRun(
         namespace_path=path,
         draft=ProcessRunDraft(
-            name="direct-run", description="snapshot", template_id=template_id
+            name="direct-run", description="snapshot", template_id=template.id
         ),
     )
     with patch.object(
@@ -149,6 +179,8 @@ def test_process_run_direct_execution_and_replay_use_flat_snapshots(db_session):
         replay = service.execute(command, context)
     assert replay.model_dump(mode="json") == snapshot
     assert len(list(next(iter(replay.steps.values())).parameters.values())) == 1
+    group = next(iter(replay.steps["Step-command-run"].parameters.values()))
+    assert group.values.dwell.value == 1
 
 
 @pytest.mark.parametrize(

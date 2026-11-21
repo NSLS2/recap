@@ -63,6 +63,8 @@ class QueryRequest(BaseModel):
         serialized_spec = spec.model_dump(mode="json")
         if not spec.include_mutable:
             serialized_spec.pop("include_mutable", None)
+        if not spec.include_run_resources:
+            serialized_spec.pop("include_run_resources", None)
         return cls(
             entity=SCHEMA_ENTITY_KEYS[schema],
             namespace_path=namespace_path,

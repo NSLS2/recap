@@ -742,6 +742,12 @@ class LocalBackend(
         except KeyError:
             model = SCHEMA_MODEL_MAPPING[schema]
         stmt = select(model)
+        from recap.run_resource import PROCESS_RUN_RESOURCE_TEMPLATE_ID
+
+        if model is Resource and not spec.include_run_resources:
+            stmt = stmt.where(Resource.process_run_id.is_(None))
+        if model is ResourceTemplate:
+            stmt = stmt.where(ResourceTemplate.id != PROCESS_RUN_RESOURCE_TEMPLATE_ID)
         context_id, ancestor_ids = self._namespace_visibility(namespace_path)
         stmt = authorization.apply(
             model,
