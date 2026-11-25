@@ -34,6 +34,14 @@ filled which slots and which parameter values were used.
 : One ordered unit of work within a process template or run. Carries parameter
 groups and slot bindings.
 
+**Run resource**
+: The managed resource whose `process_run_id` identifies one execution, allowing
+another run to reference that execution with `add_process_run()`.
+
+**Built-in slots**
+: Every process template has reserved `this_run` (the managed own-run output) and
+`input_runs` (optional, many-valued upstream run inputs) slots.
+
 **Slot**
 : A named placeholder in a process template with a direction (input or output)
 and an accepted resource type. A single slot accepts one resource; a many slot
@@ -105,6 +113,10 @@ See [Manage Resource Lifecycle](../how-to/manage-resource-lifecycle.qmd).
 **Copy-on-write**
 : Deriving a new resource from a frozen one rather than editing it, preserving
 the link to the source through `copied_from_id`.
+
+**Freezing rule**
+: Finalizing a run freezes graph roots of its outputs and unproduced inputs,
+while inputs produced by another run retain their existing lifecycle state.
 
 **Edit in place**
 : Opt-in change to an active resource or finalized process run, requested with

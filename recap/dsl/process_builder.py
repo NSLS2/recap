@@ -42,7 +42,7 @@ from recap.exceptions import (
     RecapNotFoundError,
 )
 from recap.lifecycle import LifecycleStatus
-from recap.run_resource import BUILTIN_SLOT_NAMES
+from recap.run_resource import BUILTIN_SLOT_NAMES, INPUT_RUNS_SLOT
 from recap.schemas.attribute import AttributeTemplateValidator
 from recap.schemas.namespace import NamespaceContext
 from recap.schemas.process import (
@@ -881,6 +881,32 @@ class ProcessRunBuilder:
         bind_attribute_observers(parent.children[child.name])
         self._dirty = True
         return parent.children[child.name]
+
+    def run_resource(self, run: ProcessRunSchema | UUID) -> ResourceSchema:
+        """Look up a run's managed resource using this builder's visibility."""
+        run_id = run.id if isinstance(run, ProcessRunSchema) else run
+        resources = self.backend.query(
+            ResourceSchema,
+            QuerySpec(
+                filters={"process_run_id": run_id},
+                include_run_resources=True,
+                include_mutable=True,
+            ),
+            namespace_path=self.namespace_context.path,
+        )
+        if not resources:
+            raise RecapNotFoundError(
+                f"Process run {run_id} is not visible from namespace "
+                f"{self.namespace_context.path!r}"
+            )
+        return resources[0]
+
+    def add_process_run(self, run: ProcessRunSchema | UUID) -> "ProcessRunBuilder":
+        """Append a visible run to the built-in many-valued input slot."""
+        run_id = run.id if isinstance(run, ProcessRunSchema) else run
+        if run_id == self.process_run.id:
+            raise ValueError("A process run cannot be its own input")
+        return self.assign_resource(INPUT_RUNS_SLOT, self.run_resource(run))
 
     def assign_resource(
         # self, resource_slot_name: str, resource_name: str, resource_template_name: str

@@ -173,6 +173,34 @@ def _apply_field_expressions(model, stmt, spec, joined_paths):
     return stmt
 
 
+def _select_unique_roots(model, stmt):
+    """Preserve each root's first matching row in the requested joined ordering.
+
+    Rank scalar root identities rather than comparing whole entities: root JSON
+    columns need no equality operator, and related sort columns need not appear
+    in a DISTINCT projection. Pagination is applied to the resulting roots.
+    """
+    matched = (
+        stmt.with_only_columns(
+            model.id.label("root_id"),
+            func.row_number().over(order_by=stmt._order_by_clauses).label("position"),
+            maintain_column_froms=True,
+        )
+        .order_by(None)
+        .subquery()
+    )
+    positions = (
+        select(matched.c.root_id, func.min(matched.c.position).label("first_position"))
+        .group_by(matched.c.root_id)
+        .subquery()
+    )
+    return (
+        select(model)
+        .join(positions, model.id == positions.c.root_id)
+        .order_by(positions.c.first_position)
+    )
+
+
 _SPECIAL_FILTERS = {"labels__contains", "types__names_in"}
 
 
@@ -184,10 +212,12 @@ def _validate_query_paths(schema: type[BaseModel], spec: QuerySpec) -> None:
     stmt = select(model)
     joined_paths: dict[tuple[str, ...], type] = {}
 
-    for field in spec.filters:
+    for field, value in spec.filters.items():
         if field in _SPECIAL_FILTERS:
             continue
-        resolve_path(model, stmt, tuple(field.split("__")), joined_paths)
+        stmt, column = resolve_path(model, stmt, tuple(field.split("__")), joined_paths)
+        if "__" in field and value is not None:
+            _coerce_field_value(field, column, value)
 
     for predicate in spec.predicates:
         if not isinstance(predicate, FieldPredicate):
@@ -616,7 +646,6 @@ class LocalBackend(
                 )
                 stmt = stmt.where(and_(*conditions))
 
-            stmt = stmt.distinct()
         return stmt
 
     def _build_select_process_run(self, model, stmt, spec):
@@ -648,7 +677,6 @@ class LocalBackend(
                     pf, tmpl_alias, val_alias, group_alias
                 )
                 stmt = stmt.where(and_(*conditions))
-            stmt = stmt.distinct()
         return stmt
 
     def _load_resource_subtrees(
@@ -759,10 +787,8 @@ class LocalBackend(
 
         if model is ResourceTemplate and "types__names_in" in spec.filters:
             type_names = spec.filters["types__names_in"]
-            stmt = (
-                stmt.join(ResourceTemplate.types)
-                .where(ResourceType.name.in_(type_names))
-                .group_by(ResourceTemplate.id)
+            stmt = stmt.join(ResourceTemplate.types).where(
+                ResourceType.name.in_(type_names)
             )
 
         filters = {
@@ -796,6 +822,8 @@ class LocalBackend(
                 continue
             parts = tuple(raw_key.split("__"))
             stmt, attr = resolve_path(model, stmt, parts, joined_paths)
+            if value is not None:
+                value = _coerce_field_value(raw_key, attr, value)
             stmt = stmt.where(attr == value)
 
         if model is Resource:
@@ -806,7 +834,15 @@ class LocalBackend(
 
         if model is Namespace:
             stmt = self._apply_namespace_metadata(stmt, spec)
-        return _apply_field_expressions(model, stmt, spec, joined_paths)
+        stmt = _apply_field_expressions(model, stmt, spec, joined_paths)
+        if (
+            joined_paths
+            or spec.property_filters
+            or spec.parameter_filters
+            or (model is ResourceTemplate and "types__names_in" in spec.filters)
+        ):
+            return _select_unique_roots(model, stmt)
+        return stmt
 
     def query(
         self, schema: type[SchemaT], spec: QuerySpec, *, namespace_path: str

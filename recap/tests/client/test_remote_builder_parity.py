@@ -82,6 +82,202 @@ def _seed_empty_run(scoped, name="Run 1"):
     return builder.process_run
 
 
+def test_runs_can_take_runs_as_inputs(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1.0") as template:
+        template.add_step("Reason").bind_slot("evidence", "input_runs")
+        template.add_step("Review").bind_slot("evidence", "input_runs")
+        template.finalize()
+    inputs = []
+    for name in ("First", "Second"):
+        with scoped.build_process_run(name, "", "Analyze", "1.0") as builder:
+            builder.finalize()
+        inputs.append(builder.process_run)
+    first, second = inputs
+    with scoped.build_process_run("Session", "", "Analyze", "1.0") as builder:
+        assert builder.process_run.input_run_ids == []
+        assert builder.add_process_run(first) is builder
+        builder.add_process_run(second.id)
+        before = builder.changes()
+        builder.add_process_run(first.id)
+        assert builder.changes() == before
+        builder.save()
+        child = builder.process_run.steps["Reason"].generate_child(name="uses first")
+        child.resources["evidence"] = [builder.run_resource(first)]
+        builder.add_child_step(child)
+        builder.finalize()
+    saved = builder.process_run
+    assert set(saved.input_run_ids) == {first.id, second.id}
+    assert saved.input_run_ids == [
+        a.resource.process_run_id for a in saved.assigned_resources["input_runs"]
+    ]
+    assert [
+        r.process_run_id
+        for r in saved.steps["Reason"]["uses first"].resources["evidence"]
+    ] == [first.id]
+    base = scoped.query_maker().process_runs().include(["resources", "steps"])
+    assert base.count() == 3
+    for source in (first, first.id):
+        query = base.with_input_run(source)
+        assert query.count() == 1
+        assert [run.id for run in query.all()] == [saved.id]
+        assert query.filter(name="Session").count() == 1
+        assert query.filter(name="First").count() == 0
+    assert base.count() == 3
+
+
+def test_a_run_cannot_be_its_own_input(command_client):
+    scoped = seed_command_namespace(command_client)
+    run = _seed_empty_run(scoped)
+    with scoped.build_process_run(process_run_id=run.id) as builder:
+        before = builder.changes()
+        for own in (builder.process_run, run.id):
+            with pytest.raises(ValueError) as error:
+                builder.add_process_run(own)
+            assert str(error.value) == "A process run cannot be its own input"
+            assert builder.changes() == before
+
+
+def test_input_run_query_excludes_source_and_duplicate_assignments(command_client):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1.0") as template:
+        template.add_resource_slot(
+            "custom", "process_run", "input", required=False, multiple=True
+        )
+    first = _seed_empty_run(scoped, "First")
+    with scoped.build_process_run(process_run_id=first.id) as builder:
+        builder.finalize()
+    first = builder.process_run
+    with scoped.build_process_run("Consumer", "", "Analyze", "1.0") as builder:
+        builder.assign_resource(
+            "input_runs", first.assigned_resources["this_run"].resource
+        )
+        builder.assign_resource("custom", first.assigned_resources["this_run"].resource)
+        builder.finalize()
+    query = scoped.query_maker().process_runs().with_input_run(first)
+    assert [r.id for r in query.all()] == [builder.process_run.id]
+    assert query.count() == 1
+
+
+@pytest.mark.parametrize("status", ["MUTABLE", "ACTIVE"])
+@pytest.mark.parametrize("source_path", ["beamline", "beamline/amx", "beamline/fmx"])
+@pytest.mark.parametrize("as_model", [False, True])
+def test_add_process_run_requires_a_visible_run(
+    command_client, status, source_path, as_model
+):
+    scoped = seed_command_namespace(command_client)
+    command_client.create_namespace("beamline/fmx")
+    common = command_client.namespace("beamline")
+    with common.build_process_template("Analyze", "1.0") as template:
+        template.finalize()
+    source = command_client.namespace(source_path)
+    with source.build_process_run("Producer", "", "Analyze", "1.0") as builder:
+        if status == "ACTIVE":
+            builder.finalize()
+    run = builder.process_run
+    visible = source_path == "beamline/amx" or (
+        source_path == "beamline" and status == "ACTIVE"
+    )
+    with scoped.build_process_run("Consumer", "", "Analyze", "1.0") as builder:
+        argument = run if as_model else run.id
+        if visible:
+            builder.add_process_run(argument)
+            assert builder.run_resource(argument).process_run_id == run.id
+        else:
+            with pytest.raises(RecapNotFoundError) as error:
+                builder.add_process_run(argument)
+            assert (
+                str(error.value)
+                == f"Process run {run.id} is not visible from namespace 'beamline/amx'"
+            )
+            assert builder.process_run.input_run_ids == []
+
+
+@pytest.mark.parametrize("slot", ["input_runs", "custom"])
+def test_direct_command_rejects_own_input(command_client, slot):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1.0") as template:
+        template.add_resource_slot(
+            "custom", "process_run", "input", required=False, multiple=True
+        )
+    with scoped.build_process_run("Source", "", "Analyze", "1.0") as builder:
+        pass
+    run = builder.process_run
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            UpdateProcessRun(
+                process_run_id=run.id,
+                expected_revision=run.revision,
+                assignments={slot: run.assigned_resources["this_run"].resource.id},
+            ),
+            build_local_command_context(),
+        )
+    assert error.value.message == "A process run cannot be its own input"
+
+
+def test_referenced_run_permission_reads_are_bulk(tmp_path, statement_counter):
+    from recap.commands.service import CommandService
+
+    with RecapClient.from_sqlite(tmp_path / "bulk-run-references.db") as client:
+        scoped = seed_command_namespace(client)
+        with scoped.build_process_template("Analyze", "1") as template:
+            template.finalize()
+        resources = []
+        for index in range(8):
+            with scoped.build_process_run(
+                f"Producer {index}", "", "Analyze", "1"
+            ) as builder:
+                builder.finalize()
+            resources.append(
+                builder.process_run.assigned_resources["this_run"].resource
+            )
+        for size in (1, 8):
+            with client.connection_state.sessionmaker() as session:
+                with statement_counter(client) as counter:
+                    CommandService._authorize_replay_assignments(
+                        session,
+                        scoped.namespace_path,
+                        {"input_runs": tuple(r.id for r in resources[:size])},
+                        build_local_command_context(),
+                        (),
+                    )
+                assert counter["n"] == 1
+
+
+@pytest.mark.parametrize("slot", ["input_runs", "custom"])
+def test_child_command_rejects_own_input_before_selection_validation(
+    command_client, slot
+):
+    scoped = seed_command_namespace(command_client)
+    with scoped.build_process_template("Analyze", "1") as template:
+        template.add_resource_slot(
+            "custom", "process_run", "input", required=False, multiple=True
+        )
+        template.add_step("Reason").bind_slot("evidence", slot)
+    with scoped.build_process_run("Source", "", "Analyze", "1") as builder:
+        pass
+    run = builder.process_run
+    parent = run.steps["Reason"]
+    command = UpdateProcessRun(
+        process_run_id=run.id,
+        expected_revision=run.revision,
+        child_steps=(
+            ChildStepDraft(
+                id=uuid4(),
+                parent_id=parent.id,
+                template_id=parent.template.id,
+                name="own",
+                resources={"evidence": run.assigned_resources["this_run"].resource.id},
+            ),
+        ),
+    )
+    with pytest.raises(RecapValidationError) as error:
+        scoped.connection_state.backend.writer.execute(
+            command, build_local_command_context()
+        )
+    assert error.value.message == "A process run cannot be its own input"
+
+
 @pytest.mark.parametrize("lifecycle_command", [False, True])
 def test_every_run_has_a_managed_run_resource(command_client, lifecycle_command):
     scoped = seed_command_namespace(command_client)
@@ -265,8 +461,8 @@ def test_run_resource_copy_assignments_are_forbidden_even_when_local(
 ):
     scoped = seed_command_namespace(command_client)
     source = _seed_empty_run(scoped)
-    own = source.assigned_resources["this_run"].resource
-    assignments = {"input_runs": (own.id,)}
+    producer = _seed_empty_run(scoped, "Input")
+    assignments = {"input_runs": (producer.assigned_resources["this_run"].resource.id,)}
     command = (
         CreateProcessRun(
             namespace_path=scoped.namespace_path,

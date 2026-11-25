@@ -82,6 +82,13 @@ A ProcessTemplate is a reusable workflow definition. It contains ordered steps,
 step parameters, resource slots, and role bindings. A ProcessRun is one concrete
 execution of that template.
 
+A **run resource** is the managed resource whose `process_run_id` identifies an
+execution, so a later run can use that execution itself as an input.
+Every template has two reserved **built-in slots**: `this_run`, the managed
+own-run output, and `input_runs`, optional many-valued upstream run inputs.
+Finalizing a run freezes graph roots of its outputs and unproduced inputs, while
+inputs produced by another run retain their existing lifecycle state.
+
 ```text
 ProcessTemplate: Measure Sample v1.0
 ├── input slot: sample

@@ -1595,14 +1595,18 @@ class CommandService:
                     lambda _id: None,
                 )
                 if decision is not None and decision.replayed:
+                    replayed = self._replay_graph(decision.response, ProcessRunSchema)
                     self._authorize_replay_assignments(
                         session,
                         namespace.path,
                         draft.assignments,
                         context,
                         draft.copy_assignments,
+                        steps=draft.steps,
+                        child_steps=draft.child_steps,
+                        snapshot=replayed,
                     )
-                    return self._replay_graph(decision.response, ProcessRunSchema)
+                    return replayed
                 prepare_graph_rows(
                     session,
                     [template],
@@ -1741,14 +1745,18 @@ class CommandService:
                     lambda _id: None,
                 )
                 if decision is not None and decision.replayed:
+                    replayed = self._replay_graph(decision.response, ProcessRunSchema)
                     self._authorize_replay_assignments(
                         session,
                         run.namespace.path,
                         assignments or {},
                         context,
                         copy_assignments,
+                        steps=steps,
+                        child_steps=child_steps,
+                        snapshot=replayed,
                     )
-                    return self._replay_graph(decision.response, ProcessRunSchema)
+                    return replayed
                 if (
                     description is None
                     and status is None
@@ -1911,6 +1919,7 @@ class CommandService:
                     lambda _id: None,
                 )
                 if decision is not None and decision.replayed:
+                    replayed = self._replay_graph(decision.response, ProcessRunSchema)
                     replay_assignments = {
                         slot.name: tuple(row.resource_id for row in rows)
                         for slot, rows in source.assignments.items()
@@ -1923,8 +1932,11 @@ class CommandService:
                         replay_assignments,
                         context,
                         options.changes.copy_assignments,
+                        steps=options.changes.steps,
+                        child_steps=options.changes.child_steps,
+                        snapshot=replayed,
                     )
-                    return self._replay_graph(decision.response, ProcessRunSchema)
+                    return replayed
 
                 changes = options.changes
                 copied = ProcessRun(
@@ -2225,12 +2237,34 @@ class CommandService:
             if resources
             else {}
         )
+        run_references = CommandService._assignment_resources(
+            session,
+            {
+                "references": tuple(
+                    resource.id
+                    for resource in prepared_resources.values()
+                    if resource.process_run_id is not None
+                )
+            },
+        )
         for role, resource_ids in resources.items():
             slot = step.template.resource_slots[role]
             assigned_ids = {row.resource_id for row in run.assignments_for(slot)}
             selected = []
             for resource_id in resource_ids:
                 resource = prepared_resources.get(resource_id)
+                if (
+                    resource is not None
+                    and resource_id in run_references
+                    and context is not None
+                ):
+                    CommandService._authorize_run_reference(
+                        context,
+                        resource,
+                        run_references[resource_id][1],
+                        "update_process_run",
+                        run,
+                    )
                 if not assigned_ids or resource is None:
                     raise CommandValidationError(
                         "Child override requires an assigned run resource"
@@ -2271,13 +2305,81 @@ class CommandService:
                 step.assignments[slot] = rows
 
     @staticmethod
+    def _assignment_resources(session, assignments, *, additional_ids=()):
+        """Load members and actual producer namespaces together, without N+1 reads."""
+        ids = {rid for members in assignments.values() for rid in members}
+        ids.update(additional_ids)
+        if not ids:
+            return {}
+        return {
+            resource.id: (resource, producer_path)
+            for resource, producer_path in session.execute(
+                select(Resource, Namespace.path)
+                .outerjoin(ProcessRun, Resource.process_run_id == ProcessRun.id)
+                .outerjoin(Namespace, ProcessRun.namespace_id == Namespace.id)
+                .where(Resource.id.in_(ids))
+                .options(
+                    joinedload(Resource.namespace),
+                    joinedload(Resource.template).joinedload(ResourceTemplate.types),
+                )
+            ).unique()
+        }
+
+    @staticmethod
+    def _authorize_run_reference(context, resource, producer_path, operation, run=None):
+        """Explicit run references require producer read, never just resource read."""
+        if resource.process_run_id is None:
+            return
+        if run is not None and resource.process_run_id == run.id:
+            message = "A process run cannot be its own input"
+            raise CommandValidationError(message, public_message=message)
+        if producer_path is None:
+            raise CommandNotFoundError("Process run not found")
+        CommandService._authorize_scope(
+            context, producer_path, Scope.PROCESS_RUN_READ, operation
+        )
+
+    @staticmethod
     def _authorize_replay_assignments(
-        session, destination_path, assignments, context, copy_assignments
+        session,
+        destination_path,
+        assignments,
+        context,
+        copy_assignments,
+        *,
+        steps=None,
+        child_steps=(),
+        snapshot=None,
     ):
         """Recheck current resource access before exposing a replay snapshot."""
+        # Include child-only refinements and carried run references from the
+        # original snapshot, not just assignments changed by this command.
+        reference_ids = []
+        for step in [*(steps or {}).values(), *child_steps]:
+            resources = (
+                step.get("resources", {}) if isinstance(step, dict) else step.resources
+            )
+            normalized = RESOURCE_IDS_BY_NAME.validate_python(resources)
+            reference_ids.extend(
+                rid for members in normalized.values() for rid in members
+            )
+        if snapshot is not None:
+            own_run_ids = {
+                str(root.id) for root in snapshot.roots if root.kind == "process_run"
+            }
+            reference_ids.extend(
+                record.id
+                for record in snapshot.entities
+                if record.kind == "resource"
+                and record.fields.get("process_run_id") is not None
+                and str(record.fields["process_run_id"]) not in own_run_ids
+            )
+        prepared = CommandService._assignment_resources(
+            session, assignments, additional_ids=reference_ids
+        )
         for slot_name, resource_ids in assignments.items():
             for resource_id in resource_ids:
-                resource = session.get(Resource, resource_id)
+                resource, producer_path = prepared.get(resource_id, (None, None))
                 if resource is None:
                     raise CommandNotFoundError("Resource not found")
                 CommandService._authorize_scope(
@@ -2285,6 +2387,9 @@ class CommandService:
                     resource.namespace.path,
                     Scope.RESOURCE_READ,
                     "replay_process_run",
+                )
+                CommandService._authorize_run_reference(
+                    context, resource, producer_path, "replay_process_run"
                 )
                 if slot_name in copy_assignments and not is_namespace_ancestor(
                     resource.namespace.path, destination_path
@@ -2295,6 +2400,21 @@ class CommandService:
                         Scope.RESOURCE_WRITE,
                         "replay_process_run",
                     )
+        # Ordinary copied-resource refinements retain their existing exemptions.
+        for resource_id in dict.fromkeys(reference_ids):
+            resource, producer_path = prepared.get(resource_id, (None, None))
+            if resource is None:
+                raise CommandNotFoundError("Resource not found")
+            if resource.process_run_id is not None:
+                CommandService._authorize_scope(
+                    context,
+                    resource.namespace.path,
+                    Scope.RESOURCE_READ,
+                    "replay_process_run",
+                )
+                CommandService._authorize_run_reference(
+                    context, resource, producer_path, "replay_process_run"
+                )
 
     @staticmethod
     def _apply_run_assignments(  # noqa: C901
@@ -2311,6 +2431,7 @@ class CommandService:
             )
             raise CommandValidationError(message, public_message=message)
         resource_maps = {}
+        prepared = CommandService._assignment_resources(session, assignments)
         for slot_name, resource_ids in assignments.items():
             slot = next(
                 (
@@ -2329,13 +2450,7 @@ class CommandService:
                 message = f"Slot {slot_name!r} accepts one resource"
                 raise CommandValidationError(message, public_message=message)
             for resource_id in resource_ids:
-                resource = session.scalar(
-                    select(Resource)
-                    .where(Resource.id == resource_id)
-                    .options(
-                        joinedload(Resource.template).joinedload(ResourceTemplate.types)
-                    )
-                )
+                resource, producer_path = prepared.get(resource_id, (None, None))
                 if resource is None:
                     raise CommandNotFoundError("Resource not found")
                 CommandService._authorize_scope(
@@ -2343,6 +2458,9 @@ class CommandService:
                     resource.namespace.path,
                     Scope.RESOURCE_READ,
                     "create_process_run",
+                )
+                CommandService._authorize_run_reference(
+                    context, resource, producer_path, "create_process_run", run
                 )
                 if slot_name in copy_assignments:
                     CommandService._guard_managed_resource(resource, copying=True)

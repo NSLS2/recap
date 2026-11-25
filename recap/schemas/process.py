@@ -16,6 +16,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from recap.dsl.drafts import ChildStepDraft, ProcessRunStepDraft, ResourceIds
+from recap.run_resource import INPUT_RUNS_SLOT
 from recap.schemas.common import (
     SIMPLE_FIELD,
     LoadAwareMixin,
@@ -155,6 +156,15 @@ class ProcessRunSchema(LoadAwareMixin, NamespaceOwnedFields):
     _relation_fields = frozenset({"template", "steps", "assigned_resources"})
     # ``assigned_resources`` is populated via ``include('resources')``.
     _include_hints = {"assigned_resources": "resources"}
+
+    @property
+    def input_run_ids(self) -> list[UUID]:
+        """Referenced input runs in the loaded assignment list's order."""
+        return [
+            assignment.resource.process_run_id
+            for assignment in self.assigned_resources.get(INPUT_RUNS_SLOT, [])
+            if assignment.resource.process_run_id is not None
+        ]
 
     @field_validator("steps", mode="before")
     @classmethod

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import JSON, Select
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql import visitors
 
+from recap.adapter.schema_registry import SCHEMA_REGISTRY
 from recap.adapter.transport import QueryRequest
+from recap.authorization.query import AuthorizedQuery
+from recap.commands.context import build_local_command_context
 from recap.db.attribute import AttributeGroupTemplate, AttributeTemplate
 from recap.db.process import ProcessRun, ProcessTemplate
 from recap.db.resource import Resource, ResourceTemplate, ResourceType
@@ -10,6 +16,7 @@ from recap.db.step import StepTemplate
 from recap.dsl.query import Field, QuerySpec
 from recap.exceptions import UnloadedFieldError, UnloadedFieldWarning
 from recap.run_resource import PROCESS_RUN_RESOURCE_TEMPLATE_ID
+from recap.schemas.namespace import NamespaceSchema
 from recap.schemas.process import (
     ProcessRunSchema,
     ProcessTemplateSchema,
@@ -24,6 +31,278 @@ from recap.tests.helpers.query_graphs import (  # noqa: F401
     seed_process_run,
 )
 from recap.utils.database import get_or_create
+
+
+@pytest.mark.parametrize(
+    "schema, related, filters",
+    [
+        (ProcessRunSchema, "namespace.path", {}),
+        (ResourceSchema, "namespace.path", {}),
+        (ProcessTemplateSchema, "namespace.path", {}),
+        (ResourceTemplateSchema, "namespace.path", {}),
+        (NamespaceSchema, "parent.path", {}),
+        (
+            ProcessRunSchema,
+            "namespace.path",
+            {
+                "parameter_filters": [
+                    {"name": "exposure", "value": 1, "value_type": "int"}
+                ]
+            },
+        ),
+        (
+            ResourceSchema,
+            "namespace.path",
+            {
+                "property_filters": [
+                    {"name": "reading", "value": 1, "value_type": "int"}
+                ]
+            },
+        ),
+        (
+            ResourceTemplateSchema,
+            "types.name",
+            {"filters": {"types__names_in": ["alpha", "zulu"]}},
+        ),
+    ],
+)
+def test_related_order_selection_is_postgresql_compatible(
+    db_session, schema, related, filters
+):
+    query = make_query(db_session)
+    context = build_local_command_context()
+    spec = QuerySpec(orderings=[Field(related).asc()], **filters)
+    authorization = AuthorizedQuery.for_spec(
+        context.policy,
+        context.actor,
+        namespace_path=query.context.path,
+        include_mutable=False,
+    )
+    stmt = query.backend._build_select(schema, spec, query.context.path, authorization)
+    dialect = postgresql.dialect()
+    sql = str(stmt.compile(dialect=dialect))
+    assert "ORDER BY" in sql
+    # Check every SELECT stage against PostgreSQL's DISTINCT restrictions, not
+    # only the final projection: JSON has no equality operator, and ordered
+    # expressions must be projected when DISTINCT is used.
+    for stage in visitors.iterate(stmt):
+        if not isinstance(stage, Select) or not stage._distinct:
+            continue
+        for column in stage.selected_columns:
+            assert not isinstance(column.type.dialect_impl(dialect), JSON), sql
+        for ordered in stage._order_by_clauses:
+            expression = getattr(ordered, "element", ordered)
+            assert any(
+                column.shares_lineage(expression) for column in stage.selected_columns
+            ), sql
+    model = SCHEMA_REGISTRY.by_model(schema).orm_model
+    json_columns = [
+        column for column in model.__table__.columns if isinstance(column.type, JSON)
+    ]
+    if schema in (ProcessTemplateSchema, ResourceTemplateSchema, NamespaceSchema):
+        assert json_columns
+        assert all(
+            column.type.compile(dialect=dialect) == "JSON" for column in json_columns
+        )
+
+
+@pytest.mark.parametrize(
+    "descending, expected", [(False, ["C", "A", "B"]), (True, ["A", "B", "C"])]
+)
+def test_related_many_order_pages_use_first_matching_row(
+    command_client, descending, expected
+):
+    with command_client.build_process_template("Ordering", "1") as template:
+        template.finalize()
+    producers = {}
+    for name in ("Alpha", "Zulu"):
+        with command_client.build_process_run(name, "", "Ordering", "1") as builder:
+            builder.finalize()
+        producers[name] = builder.process_run
+    for name, members in [("A", ["Alpha", "Zulu"]), ("B", ["Zulu"]), ("C", ["Alpha"])]:
+        with command_client.build_process_run(name, "", "Ordering", "1") as builder:
+            for member in members:
+                builder.add_process_run(producers[member])
+            builder.finalize()
+    related = Field("assignments.resource.name")
+    root = Field("name")
+    query = (
+        command_client.query_maker()
+        .process_runs()
+        .where(
+            Field("assignments.resource.process_run_id").in_(
+                [run.id for run in producers.values()]
+            )
+        )
+        .where(Field("id").not_in([run.id for run in producers.values()]))
+        .order_by(
+            related.desc() if descending else related.asc(),
+            root.asc() if descending else root.desc(),
+        )
+    )
+    assert [run.name for run in query.all()] == expected
+    assert query.count() == 3
+    for offset, name in enumerate(expected):
+        page = query.limit(1).offset(offset)
+        assert [run.name for run in page.all()] == [name]
+        assert page.count() == 3
+    assert query.filter(name="A").count() == 1
+    assert [run.name for run in query.filter(name="A").all()] == ["A"]
+
+
+@pytest.mark.parametrize(
+    "kind", ["process_template", "resource_template", "resource_template_types_filter"]
+)
+@pytest.mark.parametrize(
+    "descending, expected", [(False, ["C", "A", "B"]), (True, ["A", "B", "C"])]
+)
+def test_json_template_related_many_order_pages(
+    command_client, kind, descending, expected
+):
+    for name, members in [("A", ["alpha", "zulu"]), ("B", ["zulu"]), ("C", ["alpha"])]:
+        if kind == "process_template":
+            with command_client.build_process_template(name, "1") as builder:
+                for member in members:
+                    builder.add_resource_slot(
+                        member,
+                        "evidence",
+                        "input",
+                        create_resource_type=True,
+                        required=False,
+                    )
+                builder.finalize()
+        else:
+            with command_client.build_resource_template(
+                name=name, type_names=members
+            ) as builder:
+                builder.finalize()
+    if kind == "process_template":
+        query = command_client.query_maker().process_templates()
+        related = Field("resource_slots.name")
+    else:
+        query = command_client.query_maker().resource_templates()
+        related = Field("types.name")
+    if kind == "resource_template_types_filter":
+        query = query.filter(types__names_in=["alpha", "zulu"])
+    else:
+        query = query.where(related.in_(["alpha", "zulu"]))
+    query = query.order_by(
+        related.desc() if descending else related.asc(),
+        Field("name").asc() if descending else Field("name").desc(),
+    )
+    assert [template.name for template in query.all()] == expected
+    assert all(template.labels == [] for template in query.all())
+    assert query.count() == 3
+    for offset, name in enumerate(expected):
+        assert [template.name for template in query.limit(1).offset(offset).all()] == [
+            name
+        ]
+        assert query.limit(1).offset(offset).count() == 3
+
+
+@pytest.mark.parametrize(
+    "descending, expected", [(False, ["", "p", "p/q"]), (True, ["p", "p/q", ""])]
+)
+def test_json_namespace_related_many_order_pages(db_session, descending, expected):
+    from recap.db.namespace import Namespace
+    from recap.dsl.query import QueryDSL
+    from recap.lifecycle import LifecycleStatus
+    from recap.schemas.namespace import NamespaceContext
+
+    original = make_query(db_session)
+    base = original.context.path
+    root = db_session.get(Namespace, original.context.id)
+    nodes = {"": root}
+    for suffix in ("p", "p/q", "p/z", "p/q/child"):
+        parent_suffix = suffix.rpartition("/")[0]
+        nodes[suffix] = Namespace(
+            path=f"{base}/{suffix}",
+            parent=nodes[parent_suffix],
+            status=LifecycleStatus.ACTIVE,
+            metadata_json={"suffix": suffix},
+        )
+        db_session.add(nodes[suffix])
+    db_session.commit()
+    related = Field("children.path")
+    context = NamespaceContext(id=nodes["p/q"].id, path=nodes["p/q"].path)
+    query = (
+        QueryDSL(original.backend, context=context)
+        .namespaces()
+        .where(related.starts_with(f"{base}/p"))
+        .order_by(related.desc() if descending else related.asc())
+    )
+    paths = {node.path: suffix for suffix, node in nodes.items()}
+    assert [paths[namespace.path] for namespace in query.all()] == expected
+    assert query.count() == 3
+    for offset, path in enumerate(expected):
+        assert [
+            paths[namespace.path] for namespace in query.limit(1).offset(offset).all()
+        ] == [path]
+        assert query.limit(1).offset(offset).count() == 3
+
+
+@pytest.fixture
+def assignment_query_graph(command_client):
+    with command_client.build_process_template("Analyze", "1") as template:
+        template.add_resource_slot(
+            "custom", "process_run", "input", required=False, multiple=True
+        )
+        template.finalize()
+    with command_client.build_process_run("Producer", "", "Analyze", "1") as builder:
+        builder.finalize()
+    producer = builder.process_run
+    consumers = []
+    for name in ("A", "B", "C"):
+        with command_client.build_process_run(name, "", "Analyze", "1") as builder:
+            for slot in ("input_runs", "custom"):
+                builder.assign_resource(
+                    slot, producer.assigned_resources["this_run"].resource
+                )
+            builder.finalize()
+        consumers.append(builder.process_run)
+    return command_client, producer, consumers
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize(
+    "path", ["assignments__resource__process_run_id", "assignments__resource_id"]
+)
+def test_relationship_uuid_filters_count_distinct_roots(
+    assignment_query_graph, as_json, path
+):
+    client, producer, consumers = assignment_query_graph
+    value = (
+        producer.id
+        if path.endswith("process_run_id")
+        else producer.assigned_resources["this_run"].resource.id
+    )
+    query = (
+        client.query_maker()
+        .process_runs()
+        .filter(**{path: str(value) if as_json else value})
+        .where(Field("id") != producer.id)
+        .order_by(Field("name"))
+    )
+    assert [r.id for r in query.all()] == [r.id for r in consumers]
+    assert query.count() == 3
+    page = query.limit(1).offset(1)
+    assert [r.id for r in page.all()] == [consumers[1].id]
+    assert page.count() == 3  # Count remains independent of pagination.
+    assert query.filter(name="B").count() == 1
+    assert [r.id for r in query.filter(name="B").all()] == [consumers[1].id]
+    assert query.filter(name="missing").count() == 0
+
+
+@pytest.mark.parametrize(
+    "path", ["assignments__resource_id", "assignments__resource__process_run_id"]
+)
+def test_relationship_uuid_filter_rejects_invalid_values(command_client, path):
+    from recap.exceptions import RecapValidationError
+
+    query = command_client.query_maker().process_runs().filter(**{path: "not-a-uuid"})
+    for method in (query.all, query.count):
+        with pytest.raises((ValueError, RecapValidationError)):
+            method()
 
 
 def test_run_resources_are_hidden_by_default(command_client):

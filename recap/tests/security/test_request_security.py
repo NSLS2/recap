@@ -1,4 +1,5 @@
-from uuid import UUID
+from dataclasses import replace
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -14,6 +15,311 @@ from recap.exceptions import (
     RecapValidationError,
 )
 from recap.server.errors import AuthorizationDenied
+
+
+@pytest.fixture(params=["local", "rest"])
+def run_reference_security(request, tmp_path):
+    import httpx2
+
+    from recap.adapter.http_transport import HTTPTransport
+    from recap.adapter.rest import RESTAdapter
+    from recap.authentication.models import ProviderIdentity
+    from recap.client import RecapClient
+    from recap.commands.context import build_local_command_context
+    from recap.server.app import create_app
+    from recap.tests.conftest import _loopback_transport
+    from recap.tests.helpers.authorization import grant, policy
+
+    path = tmp_path / "references.db"
+    with RecapClient.from_sqlite(path) as client:
+        for namespace in ("inputs", "inputs/second", "inputs/second/consumer"):
+            client.create_namespace(namespace)
+        with client.namespace("inputs").build_process_template(
+            "Analyze", "1"
+        ) as template:
+            template.add_resource_slot(
+                "custom", "process_run", "input", required=False, multiple=True
+            )
+            template.add_step("Reason").bind_slot("evidence", "input_runs").bind_slot(
+                "custom", "custom"
+            )
+            template.finalize()
+        runs = []
+        for namespace in ("inputs/second", "inputs"):
+            with client.namespace(namespace).build_process_run(
+                "Producer", "", "Analyze", "1"
+            ) as builder:
+                builder.finalize()
+            runs.append(builder.process_run)
+        scoped = client.namespace("inputs/second/consumer")
+        with scoped.build_process_run("Source", "", "Analyze", "1") as builder:
+            pass
+        source = builder.process_run
+        context = build_local_command_context()
+        if request.param == "local":
+            identity = context.actor.identities[0]
+
+            def execute(command, permissions, key):
+                current = replace(
+                    context,
+                    idempotency_key=key,
+                    policy=policy(
+                        *(grant(identity, ns, scope) for ns, scope in permissions)
+                    ),
+                )
+                return client.connection_state.backend._execute(command, current)
+
+            yield scoped, runs, source, execute
+        else:
+            app = create_app(path, api_key="isolated-test-key")
+            identity = ProviderIdentity(provider="api-key", subject="single-user")
+            with TestClient(app) as api:
+                transport = HTTPTransport("isolated-test-key")
+                transport._client.close()
+                transport._client = httpx2.Client(transport=_loopback_transport(api))
+                rest = RESTAdapter("http://recap.test", _transport=transport)
+
+                def execute(command, permissions, key):
+                    app.state.namespace_policy = policy(
+                        *(grant(identity, ns, scope) for ns, scope in permissions)
+                    )
+                    try:
+                        return rest.execute(
+                            command, replace(context, idempotency_key=key)
+                        )
+                    except RecapPermissionDeniedError as error:
+                        assert error.status_code == 403
+                        assert error.code == "permission_denied"
+                        assert error.message == "Permission denied"
+                        assert UUID(error.request_id).version == 4
+                        raise
+
+                try:
+                    yield scoped, runs, source, execute
+                finally:
+                    transport._client.close()
+
+
+@pytest.mark.parametrize("slot", ["input_runs", "custom"])
+@pytest.mark.parametrize("operation", ["create", "update", "copy", "update-in-place"])
+def test_linking_a_run_requires_process_run_read(
+    run_reference_security, slot, operation
+):
+    from recap.authorization.scopes import Scope
+    from recap.commands.models import CopyProcessRun, CreateProcessRun, UpdateProcessRun
+    from recap.dsl.drafts import ProcessRunDraft
+    from recap.schemas.process import ProcessRunCopyChanges, ProcessRunCopyOptions
+
+    scoped, runs, source, execute = run_reference_security
+    assignments = {slot: [r.assigned_resources["this_run"].resource.id for r in runs]}
+    if operation == "create":
+        command = CreateProcessRun(
+            namespace_path=scoped.namespace_path,
+            draft=ProcessRunDraft(
+                name="Consumer",
+                description="",
+                template_id=source.template.id,
+                assignments=assignments,
+            ),
+        )
+    elif operation == "copy":
+        command = CopyProcessRun(
+            source_process_run_id=source.id,
+            destination_namespace_path=scoped.namespace_path,
+            options=ProcessRunCopyOptions(
+                changes=ProcessRunCopyChanges(assignments=assignments)
+            ),
+        )
+    else:
+        if operation == "update-in-place":
+            with scoped.build_process_run(process_run_id=source.id) as builder:
+                builder.finalize()
+            source = builder.process_run
+        command = UpdateProcessRun(
+            process_run_id=source.id,
+            expected_revision=source.revision,
+            assignments=assignments,
+            in_place=operation == "update-in-place",
+        )
+    permissions = [
+        ("inputs", Scope.RESOURCE_READ),
+        ("inputs", Scope.PROCESS_TEMPLATE_READ),
+        (scoped.namespace_path, Scope.PROCESS_RUN_WRITE),
+        (scoped.namespace_path, Scope.PROCESS_RUN_READ),
+    ]
+    key = str(uuid4())
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, permissions, key)
+    granted = [*permissions, ("inputs", Scope.PROCESS_RUN_READ)]
+    result = execute(command, granted, key)
+    assert {a.resource.process_run_id for a in result.assigned_resources[slot]} == {
+        r.id for r in runs
+    }
+    assert result.assigned_resources["this_run"].resource.process_run_id == result.id
+    snapshot = result.model_dump(mode="json")
+    assert execute(command, granted, key).model_dump(mode="json") == snapshot
+    # The first producer remains readable in the descendant namespace; the later
+    # ancestor producer loses read while ResourceRead still covers both members.
+    revoked = [*permissions, ("inputs/second", Scope.PROCESS_RUN_READ)]
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, revoked, key)
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, permissions, key)
+
+
+@pytest.mark.parametrize("slot", ["input_runs", "custom"])
+@pytest.mark.parametrize("operation", ["add-child", "update-child", "copy-carried"])
+def test_child_run_references_recheck_current_read(
+    run_reference_security, slot, operation
+):
+    from recap.authorization.scopes import Scope
+    from recap.commands.models import CopyProcessRun, UpdateProcessRun
+    from recap.dsl.drafts import ChildStepDraft
+
+    scoped, runs, source, execute = run_reference_security
+    resources = [r.assigned_resources["this_run"].resource for r in runs]
+    role = "evidence" if slot == "input_runs" else "custom"
+    with scoped.build_process_run(process_run_id=source.id) as builder:
+        for resource in resources:
+            builder.assign_resource(slot, resource)
+        builder.save()
+        if operation in ("update-child", "copy-carried"):
+            child = builder.process_run.steps["Reason"].generate_child(name="selected")
+            child.resources[role] = [resources[0]]
+            builder.add_child_step(child)
+    source = builder.process_run
+    parent = source.steps["Reason"]
+    if operation == "copy-carried":
+        command = CopyProcessRun(
+            source_process_run_id=source.id,
+            destination_namespace_path=scoped.namespace_path,
+        )
+    elif operation == "add-child":
+        command = UpdateProcessRun(
+            process_run_id=source.id,
+            expected_revision=source.revision,
+            child_steps=(
+                ChildStepDraft(
+                    id=uuid4(),
+                    parent_id=parent.id,
+                    template_id=parent.template.id,
+                    name="selected",
+                    resources={role: [r.id for r in resources]},
+                ),
+            ),
+        )
+    else:
+        command = UpdateProcessRun(
+            process_run_id=source.id,
+            expected_revision=source.revision,
+            steps={
+                str(parent["selected"].id): {
+                    "resources": {role: [r.id for r in resources]}
+                }
+            },
+        )
+    permissions = [
+        ("inputs", Scope.RESOURCE_READ),
+        ("inputs", Scope.PROCESS_TEMPLATE_READ),
+        (scoped.namespace_path, Scope.PROCESS_RUN_READ),
+        (scoped.namespace_path, Scope.PROCESS_RUN_WRITE),
+    ]
+    key = str(uuid4())
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, permissions, key)
+    granted = [*permissions, ("inputs", Scope.PROCESS_RUN_READ)]
+    result = execute(command, granted, key)
+    expected = {r.id for r in runs} if operation != "copy-carried" else {runs[0].id}
+    assert {
+        r.process_run_id for r in result.steps["Reason"]["selected"].resources[role]
+    } == expected
+    snapshot = result.model_dump(mode="json")
+    assert execute(command, granted, key).model_dump(mode="json") == snapshot
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, [*permissions, ("inputs/second", Scope.PROCESS_RUN_READ)], key)
+
+
+def test_mixed_assignment_replay_checks_later_run_member(run_reference_security):
+    from recap.authorization.scopes import Scope
+    from recap.commands.models import CreateProcessRun
+    from recap.dsl.drafts import ProcessRunDraft
+
+    scoped, runs, source, execute = run_reference_security
+    with scoped.build_resource_template(
+        name="Ordinary", type_names=["process_run"]
+    ) as template:
+        template.finalize()
+    ordinary = scoped.create_resource("Ordinary evidence", "Ordinary")
+    permissions = [
+        ("inputs", Scope.RESOURCE_READ),
+        ("inputs", Scope.PROCESS_TEMPLATE_READ),
+        (scoped.namespace_path, Scope.PROCESS_RUN_WRITE),
+    ]
+    ordinary_command = CreateProcessRun(
+        namespace_path=scoped.namespace_path,
+        draft=ProcessRunDraft(
+            name="Ordinary only",
+            description="",
+            template_id=source.template.id,
+            assignments={"custom": ordinary.id},
+        ),
+    )
+    result = execute(ordinary_command, permissions, str(uuid4()))
+    assert result.assigned_resources["custom"][0].resource.process_run_id is None
+    command = CreateProcessRun(
+        namespace_path=scoped.namespace_path,
+        draft=ProcessRunDraft(
+            name="Mixed",
+            description="",
+            template_id=source.template.id,
+            assignments={
+                "custom": [
+                    ordinary.id,
+                    runs[-1].assigned_resources["this_run"].resource.id,
+                ]
+            },
+        ),
+    )
+    key = str(uuid4())
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, permissions, key)
+    granted = [*permissions, ("inputs", Scope.PROCESS_RUN_READ)]
+    snapshot = execute(command, granted, key).model_dump(mode="json")
+    assert execute(command, granted, key).model_dump(mode="json") == snapshot
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(command, permissions, key)
+
+
+def test_content_only_replay_rechecks_carried_run_references(run_reference_security):
+    from recap.authorization.scopes import Scope
+    from recap.commands.models import UpdateProcessRun
+
+    scoped, runs, source, execute = run_reference_security
+    with scoped.build_process_run(process_run_id=source.id) as builder:
+        for run in runs:
+            builder.add_process_run(run)
+    source = builder.process_run
+    command = UpdateProcessRun(
+        process_run_id=source.id, expected_revision=source.revision, description="note"
+    )
+    permissions = [
+        ("inputs", Scope.RESOURCE_READ),
+        (scoped.namespace_path, Scope.PROCESS_RUN_WRITE),
+        ("inputs", Scope.PROCESS_RUN_READ),
+    ]
+    key = str(uuid4())
+    snapshot = execute(command, permissions, key).model_dump(mode="json")
+    assert execute(command, permissions, key).model_dump(mode="json") == snapshot
+    with pytest.raises(RecapPermissionDeniedError):
+        execute(
+            command,
+            [
+                ("inputs", Scope.RESOURCE_READ),
+                (scoped.namespace_path, Scope.PROCESS_RUN_WRITE),
+                ("inputs/second", Scope.PROCESS_RUN_READ),
+            ],
+            key,
+        )
 
 
 def _assert_request_id(response):

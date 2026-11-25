@@ -449,6 +449,13 @@ class ProcessRunQuery(BaseQuery[ProcessRunSchema]):
     model = ProcessRunSchema
     default_schema = None
 
+    def with_input_run(self, run: ProcessRunSchema | UUID) -> "ProcessRunQuery":
+        """Find consumers through actual assignments, excluding the source run."""
+        run_id = run.id if isinstance(run, ProcessRunSchema) else run
+        return self.filter(assignments__resource__process_run_id=run_id).where(
+            Field("id") != run_id
+        )
+
     def __init__(
         self,
         backend: "ReadBackend",

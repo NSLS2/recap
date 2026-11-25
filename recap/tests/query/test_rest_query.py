@@ -20,6 +20,97 @@ from recap.schemas.resource import ResourceRef, ResourceSchema
 from recap.server.query_service import QueryService
 
 
+@pytest.mark.parametrize("route", ["/api/v1/query", "/api/v1/query/count"])
+@pytest.mark.parametrize(
+    "path", ["assignments__resource_id", "assignments__resource__process_run_id", "id"]
+)
+def test_rest_uuid_filter_invalid_value_is_safe_validation_error(
+    api_client, auth_header, route, path
+):
+    response = api_client.post(
+        route,
+        headers=auth_header,
+        json={
+            "entity": "process_run",
+            "namespace_path": "",
+            "spec": {"filters": {path: "not-a-uuid"}},
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+    assert "not-a-uuid" not in response.text
+
+
+def test_assignment_query_deduplicates_only_authorized_roots(tmp_path, auth_header):
+    from fastapi.testclient import TestClient
+
+    from recap.client import RecapClient
+    from recap.server.app import create_app
+    from recap.tests.helpers.authorization import grant, policy
+
+    path = tmp_path / "authorized-assignment-query.db"
+    with RecapClient.from_sqlite(path) as client:
+        client.create_namespace("inputs")
+        client.create_namespace("inputs/consumer")
+        with client.namespace("inputs").build_process_template(
+            "Analyze", "1"
+        ) as template:
+            template.add_resource_slot(
+                "custom", "process_run", "input", required=False, multiple=True
+            )
+            template.finalize()
+        with client.namespace("inputs").build_process_run(
+            "Producer", "", "Analyze", "1"
+        ) as builder:
+            builder.finalize()
+        producer = builder.process_run
+        for namespace in ("inputs", "inputs/consumer"):
+            with client.namespace(namespace).build_process_run(
+                "Consumer", "", "Analyze", "1"
+            ) as builder:
+                for slot in ("input_runs", "custom"):
+                    builder.assign_resource(
+                        slot, producer.assigned_resources["this_run"].resource
+                    )
+                builder.finalize()
+        visible = builder.process_run
+    app = create_app(path, api_key="secret")
+    identity = ProviderIdentity(provider="api-key", subject="single-user")
+    app.state.namespace_policy = policy(
+        grant(identity, "inputs", Scope.NAMESPACE_READ),
+        grant(identity, "inputs", Scope.RESOURCE_READ),
+        grant(identity, "inputs/consumer", Scope.PROCESS_RUN_READ),
+    )
+    body = {
+        "entity": "process_run",
+        "namespace_path": "inputs/consumer",
+        "spec": {
+            "filters": {"assignments__resource__process_run_id": str(producer.id)},
+            "limit": 1,
+            "offset": 0,
+        },
+    }
+    with TestClient(app) as api:
+        result = api.post("/api/v1/query", headers=auth_header, json=body)
+        assert result.status_code == 200
+        assert [root["id"] for root in result.json()["roots"]] == [str(visible.id)]
+        count = api.post("/api/v1/query/count", headers=auth_header, json=body)
+        assert count.status_code == 200
+        assert count.json() == 1
+        body["spec"]["offset"] = 1
+        assert (
+            api.post("/api/v1/query", headers=auth_header, json=body).json()["roots"]
+            == []
+        )
+        assert (
+            api.post("/api/v1/query/count", headers=auth_header, json=body).json() == 1
+        )
+        body["spec"]["filters"]["name"] = "missing"
+        assert (
+            api.post("/api/v1/query/count", headers=auth_header, json=body).json() == 0
+        )
+
+
 def test_rest_query_returns_transport_result(
     integration_database_path, query_resource_tree_path, auth_header
 ):

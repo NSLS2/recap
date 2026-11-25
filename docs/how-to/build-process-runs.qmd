@@ -73,6 +73,39 @@ a many slot, but `set_model()` cannot remove an assigned resource or move it to
 another slot. A single slot still permits replacement of its unsaved draft
 selection; replacing a saved single-slot assignment is rejected.
 
+## Use another run as an input
+
+Every run has a managed **run resource** identifying that execution. RECAP creates
+the reserved `this_run` output slot and the optional, many-valued `input_runs`
+input slot on every process template; do not declare or assign `this_run` yourself.
+Use `add_process_run()` with a run model or UUID to append run inputs:
+
+```python
+with namespace.build_process_template("Analyze runs", "1.0") as template:
+    template.add_step("Reason").bind_slot("evidence", "input_runs")
+    template.finalize()
+
+with namespace.build_process_run("Comparison", "", "Analyze runs", "1.0") as builder:
+    builder.add_process_run(first_run)
+    builder.add_process_run(second_run.id)
+    builder.finalize()
+
+saved = builder.process_run
+input_ids = saved.input_run_ids
+evidence = saved.steps["Reason"].resources["evidence"]  # list of run resources
+```
+
+Repeated inputs are a no-op. `input_run_ids` is empty without inputs and follows
+the loaded assignment list's order, not a guaranteed persisted insertion order;
+when querying saved runs, request `include_resources()` to load that list.
+`builder.run_resource(run_or_id)` looks up the corresponding resource in the
+builder's namespace, even when given a model. An unfinished producer is visible
+only in its own namespace; a finished producer is also visible to descendants,
+never to siblings. A run cannot be its own input. Linking requires both resource
+read and referenced process-run read; retries recheck current permissions.
+Managed run resources cannot be independently copied or edited. Copying a run
+creates its own new `this_run` resource and retains its upstream input references.
+
 ## Resources must be visible from the run's namespace
 
 A slot resource must belong to the run's namespace or one of its ancestors.

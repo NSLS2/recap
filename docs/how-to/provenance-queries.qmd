@@ -14,7 +14,7 @@ answer where a resource came from and which workflows used it.
 runs = (
     namespace.query_maker()
     .process_runs()
-    .filter(resources__id=resource.id)
+    .filter(assignments__resource_id=resource.id)
     .include_steps()
     .all()
 )
@@ -22,6 +22,25 @@ runs = (
 
 The reverse traversal starts from a process run and loads assigned resources.
 This is useful for finding outputs and inputs of one workflow execution.
+
+## Find runs that used a run
+
+```python
+consumers = (
+    namespace.query_maker()
+    .process_runs()
+    .with_input_run(producer_run)  # producer_run.id is also accepted
+    .include_resources()
+    .all()
+)
+count = namespace.query_maker().process_runs().with_input_run(producer_run.id).count()
+```
+
+This traverses actual run-level resource assignments, including compatible custom
+slots, and excludes the producer's own `this_run` assignment. Each consumer
+appears once even if several slots reference the producer; step mirrors do not
+duplicate results. Normal namespace visibility, permissions, filters, and loading
+options still apply. Counts ignore limit/offset, as for other queries.
 
 ## Find copied-resource lineage
 
@@ -55,7 +74,9 @@ run = (
 )
 
 for slot_name, assignment in run.assigned_resources.items():
-    print(slot_name, assignment.resource.name)
+    assignments = assignment if isinstance(assignment, list) else [assignment]
+    for item in assignments:
+        print(slot_name, item.resource.name)
 
 for step_name, step in run.steps.items():
     print(step_name, step.parameters)
@@ -88,7 +109,7 @@ Add steps and parameters when the consuming workflow details are needed.
 consumers = (
     namespace.query_maker()
     .process_runs()
-    .filter(resources__id=sample.id)
+    .filter(assignments__resource_id=sample.id)
     .include_steps(include_parameters=True)
     .all()
 )

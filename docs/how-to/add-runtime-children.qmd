@@ -71,6 +71,34 @@ with namespace.build_process_run(process_run_id=pool.id) as builder:
 selected = builder.process_run.steps["Mix"]["selected samples"].resources["inputs"]
 ```
 
+### Select run inputs in a child step
+
+Bind an evidence role to the built-in `input_runs` slot, then use looked-up run
+resources for a child's nonempty selection:
+
+```python
+with namespace.build_process_template("Analyze runs", "1.0") as template:
+    template.add_step("Reason").bind_slot("evidence", "input_runs")
+    template.finalize()
+
+with namespace.build_process_run("Comparison", "", "Analyze runs", "1.0") as builder:
+    builder.add_process_run(first_run)
+    builder.add_process_run(second_run.id)
+    builder.save()
+    child = builder.process_run.steps["Reason"].generate_child(name="uses first")
+    child.resources["evidence"] = [builder.run_resource(first_run.id)]
+    builder.add_child_step(child)
+    builder.finalize()
+
+selected = builder.process_run.steps["Reason"]["uses first"].resources["evidence"]
+```
+
+The child selects only the first input without removing the second run-level
+assignment. Run-resource lookup follows the same visibility rules as
+[`add_process_run()`](build-process-runs.qmd#use-another-run-as-an-input), and
+explicit child selections and their retries require referenced process-run read
+as well as resource read.
+
 Without an explicit selection, a child inherits the full assignment list. The
 same scalar/list rule applies when replacing an existing child's resource roles
 through `get_model()` and `set_model()`. These refinements do not remove or
