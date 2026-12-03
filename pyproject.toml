@@ -35,7 +35,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/NSLS2/recap"
-Documentation = "https://github.com/NSLS2/recap"
+Documentation = "https://nsls2.github.io/recap/"
 Repository = "https://github.com/NSLS2/recap.git"
 Issues = "https://github.com/NSLS2/recap/issues"
 

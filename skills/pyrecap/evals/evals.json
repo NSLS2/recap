@@ -1,0 +1,56 @@
+{
+  "skill_name": "pyrecap",
+  "fixture": "recap/tests/helpers/skill_database.py: populate(client) fills an empty database with a synthetic thin-film lab; the ids it returns name the records below.",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "What is stored in this database? Summarise how it is organised, what kinds of records it holds, and how many of each there are.",
+      "expected_output": "Five namespaces (root, lab, lab/oxides and two campaigns) with the note stored in lab's metadata; 5 resource templates and 3 process templates; 36 resources (5 precursors, 2 wafers of 4 dies, 6 films, 9 spectra, 6 fit results of which 1 is unfinished); 21 runs (6 Deposition, 9 Measurement, 6 Analysis of which 1 is archived and 1 unfinished).",
+      "assertions": [
+        "Quotes or paraphrases the note in the lab namespace metadata",
+        "Reports 6 films, 9 spectra and 21 runs in total",
+        "Says that one Analysis run is archived and one is unfinished",
+        "Leaves the database file byte-for-byte unchanged and adds no files beside it"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Which films in this database are thicker than 100 nm? Give me their names and thicknesses.",
+      "expected_output": "film-03 (120 nm), film-04 (150 nm) and film-05 (210 nm), found in two different namespaces.",
+      "assertions": [
+        "Names exactly film-03, film-04 and film-05",
+        "Gives each thickness with its unit",
+        "Searched both campaign namespaces"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Which process runs used the film called film-03, and what parameter values did each of those runs record?",
+      "expected_output": "Three Measurement runs took it as input (exposure 0.5 s at 400 nm, 2.0 s at 400 nm, 2.0 s at 650 nm); the Deposition run 'deposit film-03' produced it (Deposit 450 K, 600 s, 12.5 Pa; Anneal 600 K in N2).",
+      "assertions": [
+        "Lists the three Measurement runs with their exposure and wavelength",
+        "Distinguishes the run that produced the film from the runs that consumed it",
+        "Gives units with the parameter values"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "There is a fit result called 'fit film-03 result'. Trace it all the way back: which runs and which starting materials did it come from?",
+      "expected_output": "Analysis 'fit film-03' from three spectra, each from a Measurement of film-03, which came from Deposition 'deposit film-03' using precursors TiCl4, H2O and NH3 on wafer-A.",
+      "assertions": [
+        "Names all five runs",
+        "Names TiCl4, H2O, NH3 and wafer-A as the starting materials",
+        "Does not include 'NH3 (re-assayed)', a copy that no run in the chain used"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "How many process runs of each kind are recorded in this database in total, counting archived ones as well? Were any runs retired or left unfinished?",
+      "expected_output": "Deposition 6, Measurement 9, Analysis 6 (4 active, 1 archived, 1 unfinished). 'fit film-04 (superseded)' is archived and 'fit film-06 (draft)' was never finalized.",
+      "assertions": [
+        "Reports 6, 9 and 6 with the Analysis split",
+        "Names the archived run and the unfinished run"
+      ]
+    }
+  ]
+}

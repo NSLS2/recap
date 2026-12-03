@@ -248,6 +248,15 @@ reference:
         members: true
       - name: AttributeTemplateValidator
         members: true
+# Agent Skill
+# -----------
+# The curated skill in skills/pyrecap/ is listed explicitly so its reference
+# files and scripts are published next to SKILL.md for `npx skills add`.
+skill:
+  skills:
+    - name: pyrecap
+      file: skills/pyrecap/SKILL.md
+
 # Site URL
 # --------
 # Canonical address of the deployed documentation site.
